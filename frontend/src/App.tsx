@@ -5,6 +5,7 @@ import { Spinner } from "./components/ui";
 import Login from "./pages/Login";
 import Cases from "./pages/Cases";
 import CaseDetail from "./pages/CaseDetail";
+import ClipPeople from "./pages/ClipPeople";
 import CaseAlerts from "./pages/CaseAlerts";
 import ClipSetup from "./pages/ClipSetup";
 import TransactionPage from "./pages/Transaction";
@@ -36,6 +37,7 @@ export default function App() {
       <Route path="/login" element={<Login />} />
       <Route path="/cases" element={<Protected><Cases /></Protected>} />
       <Route path="/cases/:id" element={<Protected><CaseDetail /></Protected>} />
+      <Route path="/cases/:caseId/clips/:clipId" element={<Protected><ClipPeople /></Protected>} />
       <Route path="/cases/:id/alerts" element={<Protected><CaseAlerts /></Protected>} />
       <Route path="/cases/:id/export" element={<Protected><ExportPage /></Protected>} />
       <Route path="/clips/:id/setup" element={<Protected><ClipSetup /></Protected>} />

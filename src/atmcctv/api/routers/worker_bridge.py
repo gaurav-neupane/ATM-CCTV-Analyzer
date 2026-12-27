@@ -253,7 +253,7 @@ def _ingest_coarse_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, 
     # Journal-free default: automatically enqueue dense face indexing for every clip.
     cfg = get_config()
     if not bool((cfg.get("pipeline") or {}).get("use_journal", False)) or clip.kind == "gallery":
-        enqueue("index", {"clip_id": clip.id}, case_id=clip.case_id, s=s)
+        enqueue(s, "index", {"clip_id": clip.id}, case_id=clip.case_id, user_id=job.created_by)
     audit.append(
         s,
         "tracked_remote",
@@ -284,8 +284,32 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
         track = s.exec(select(Track).where(Track.clip_id == clip.id, Track.track_no == track_no)).first()
         if not track:
             continue
+        # Remove any duplicate tracks merged into this canonical person.
+        for merged_no in te.get("merged_track_nos") or []:
+            dup = s.exec(select(Track).where(Track.clip_id == clip.id, Track.track_no == int(merged_no))).first()
+            if dup and dup.id != track.id:
+                for old_f in s.exec(select(FaceRow).where(FaceRow.track_id == dup.id)).all():
+                    s.delete(old_f)
+                old_t = s.exec(select(Template).where(Template.track_id == dup.id)).first()
+                if old_t:
+                    FaceIndex().remove(old_t.face_ids_json, [dup.id])
+                    s.delete(old_t)
+                s.delete(dup)
+
         track.face_visible_frac = te.get("face_visible_frac")
-        track.stats_json = te.get("stats")
+        stats = dict(te.get("stats") or {})
+        if te.get("segments"):
+            stats["segments"] = te["segments"]
+        body_arc = te.get("body_file")
+        if body_arc:
+            safe_b = _safe_rel(body_arc)
+            if safe_b in zf.namelist():
+                bdir = paths.clip_dir(clip.case_id, clip.id) / "tracks" / str(track.track_no)
+                bdir.mkdir(parents=True, exist_ok=True)
+                bp = bdir / "body.jpg"
+                bp.write_bytes(zf.read(safe_b))
+                stats["body_path"] = paths.rel(bp)
+        track.stats_json = stats
 
         # Clean previous faces / template for this track.
         for old_f in s.exec(select(FaceRow).where(FaceRow.track_id == track.id)).all():

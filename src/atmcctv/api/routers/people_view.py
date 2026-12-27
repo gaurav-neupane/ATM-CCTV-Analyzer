@@ -1,0 +1,185 @@
+"""Simplified Case -> Video -> People -> Run Face Match API endpoints."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
+from sqlmodel import Session, select
+
+from ... import paths
+from ...core.index import FaceIndex, band_of, effective_bands
+from ...db.models import Case, Clip, FaceRow, Template, Track, User
+from ...settings import get_config
+from ..deps import APIError, clip_or_404, get_db, viewer
+
+router = APIRouter(tags=["people-view"])
+
+MIN_MATCH_SCORE = 0.15
+MAX_MATCHES = 50
+
+
+def _face_brief(f: FaceRow, sim: float | None = None) -> dict[str, Any]:
+    return {
+        "face_id": f.id,
+        "pts": round(float(f.pts), 3),
+        "wall_time": f.wall_time,
+        "total": round(float(f.total), 2),
+        "grade": f.grade,
+        "searchable": bool(f.searchable),
+        "flags": list(f.flags_json or []),
+        "score": round(float(sim), 4) if sim is not None else None,
+        "crop_url": f"/media/face/{f.id}/crop",
+        "aligned_url": f"/media/face/{f.id}/aligned",
+        "frame_url": f"/media/face/{f.id}/frame" if f.frame_path else None,
+    }
+
+
+@router.get("/clips/{clip_id}/people")
+def clip_people(clip_id: str, u: User = Depends(viewer), s: Session = Depends(get_db)) -> dict[str, Any]:
+    """Return every deduplicated detected person in a clip with best faces and body fallback."""
+    clip = clip_or_404(s, u, clip_id)
+    tracks = s.exec(select(Track).where(Track.clip_id == clip.id).order_by(Track.t_start, Track.id)).all()
+    people: list[dict[str, Any]] = []
+    for tr in tracks:
+        faces = s.exec(
+            select(FaceRow).where(FaceRow.track_id == tr.id).order_by(FaceRow.searchable.desc(), FaceRow.total.desc())
+        ).all()
+        tmpl = s.exec(select(Template).where(Template.track_id == tr.id)).first()
+        stats = tr.stats_json or {}
+        segments = stats.get("segments") or [{"t_start": round(tr.t_start, 2), "t_end": round(tr.t_end, 2)}]
+        has_body = bool(stats.get("body_path") and paths.absp(stats["body_path"]) and paths.absp(stats["body_path"]).exists())
+        people.append(
+            {
+                "track_id": tr.id,
+                "track_no": tr.track_no,
+                "source": tr.source,
+                "t_start": round(float(tr.t_start), 2),
+                "t_end": round(float(tr.t_end), 2),
+                "segments": segments,
+                "indexed": bool(tr.indexed),
+                "has_embedding": tmpl is not None,
+                "body_url": f"/media/track/{tr.id}/body" if has_body else None,
+                "merged_from": stats.get("merged_from") or [],
+                "note": stats.get("note"),
+                "faces": [_face_brief(f) for f in faces],
+            }
+        )
+    return {
+        "clip_id": clip.id,
+        "case_id": clip.case_id,
+        "orig_name": clip.orig_name,
+        "status": clip.status,
+        "people": people,
+    }
+
+
+@router.get("/media/track/{track_id}/body")
+def track_body_image(track_id: int, u: User = Depends(viewer), s: Session = Depends(get_db)):
+    tr = s.get(Track, track_id)
+    if not tr:
+        raise HTTPException(status_code=404, detail="Track not found")
+    clip_or_404(s, u, tr.clip_id)
+    bpath = (tr.stats_json or {}).get("body_path")
+    p = paths.absp(bpath)
+    if not p or not p.exists():
+        raise HTTPException(status_code=404, detail="Body crop not available")
+    return FileResponse(str(p), media_type="image/jpeg")
+
+
+@router.post("/tracks/{track_id}/match")
+def match_track_in_db(track_id: int, u: User = Depends(viewer), s: Session = Depends(get_db)) -> dict[str, Any]:
+    """Instant local Milvus Lite similarity search for one detected person across ALL cases & videos."""
+    tr = s.get(Track, track_id)
+    if not tr:
+        raise APIError(404, "NOT_FOUND", f"Track {track_id} not found")
+    clip = clip_or_404(s, u, tr.clip_id)
+    tmpl = s.exec(select(Template).where(Template.track_id == tr.id)).first()
+    if not tmpl or not tmpl.vector:
+        raise APIError(409, "NO_EMBEDDING", "This person has no searchable face embedding to match against the database.")
+
+    q_vec = np.frombuffer(tmpl.vector, np.float32)
+    cfg = get_config()
+    bands, calibrated = effective_bands(dict(cfg.search.bands))
+
+    idx = FaceIndex()
+    n_faces = idx.faces.ntotal
+    n_tmpls = idx.templates.ntotal
+    if n_faces == 0 and n_tmpls == 0:
+        return {"track_id": tr.id, "bands": bands, "calibrated": calibrated, "matches": []}
+
+    f2t = {f.id: f.track_id for f in s.exec(select(FaceRow).where(FaceRow.embedding.is_not(None))).all()}
+    face_sims: dict[int, float] = {}
+    raw = idx.search(q_vec, f2t, k_faces=max(2000, n_faces), face_sims_out=face_sims)
+
+    # Exclude the query track itself so results show other appearances across videos/cases.
+    ranked = [
+        (tid, r)
+        for tid, r in sorted(raw.items(), key=lambda kv: -kv[1]["score"])
+        if tid != tr.id and float(r["score"]) >= MIN_MATCH_SCORE
+    ][:MAX_MATCHES]
+
+    all_top_fids = {int(fid) for _tid, r in ranked for fid in r.get("top_face_ids", [])}
+    faces_by_id = (
+        {f.id: f for f in s.exec(select(FaceRow).where(FaceRow.id.in_(list(all_top_fids)))).all()}
+        if all_top_fids
+        else {}
+    )
+    cases_by_id = {c.id: c for c in s.exec(select(Case)).all()}
+    clips_by_id = {c.id: c for c in s.exec(select(Clip)).all()}
+    tracks_by_id = {t.id: t for t in s.exec(select(Track)).all()}
+
+    matches: list[dict[str, Any]] = []
+    for tid, r in ranked:
+        mtr = tracks_by_id.get(tid)
+        mclip = clips_by_id.get(mtr.clip_id) if mtr else None
+        if not mtr or not mclip:
+            continue
+        mcase = cases_by_id.get(mclip.case_id)
+        top_rows = [faces_by_id[fid] for fid in r.get("top_face_ids", []) if fid in faces_by_id]
+        if not top_rows:
+            top_rows = s.exec(
+                select(FaceRow)
+                .where(FaceRow.track_id == tid, FaceRow.embedding.is_not(None))
+                .order_by(FaceRow.total.desc())
+                .limit(3)
+            ).all()
+        face_items = []
+        for f in top_rows[:3]:
+            sim = face_sims.get(f.id)
+            if sim is None and f.embedding is not None:
+                sim = float(np.dot(q_vec, np.frombuffer(f.embedding, np.float32)))
+            face_items.append(_face_brief(f, sim))
+        face_items.sort(key=lambda x: -(x["score"] if x["score"] is not None else -1.0))
+
+        score = float(r["score"])
+        matches.append(
+            {
+                "track_id": mtr.id,
+                "track_no": mtr.track_no,
+                "clip_id": mclip.id,
+                "clip_name": mclip.orig_name,
+                "case_id": mclip.case_id,
+                "case_ref": mcase.ref_no if mcase else "",
+                "case_title": mcase.title if mcase else "",
+                "same_clip": mclip.id == clip.id,
+                "same_case": mclip.case_id == clip.case_id,
+                "score": round(score, 4),
+                "band": band_of(score, bands) or "low",
+                "t_start": round(float(mtr.t_start), 2),
+                "t_end": round(float(mtr.t_end), 2),
+                "faces": face_items,
+            }
+        )
+
+    return {
+        "track_id": tr.id,
+        "clip_id": clip.id,
+        "bands": bands,
+        "calibrated": calibrated,
+        "index_faces": n_faces,
+        "index_templates": n_tmpls,
+        "matches": matches,
+    }

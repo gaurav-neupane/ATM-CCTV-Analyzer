@@ -173,6 +173,123 @@ class RemoteWorker:
         shutil.copy2(js_path, cache_dir / "tracks.json")
         return zip_path
 
+    @staticmethod
+    def _extract_body_crop(src: FrameSource, track) -> np.ndarray | None:
+        """Return the largest, highest-confidence person crop from a coarse track (fallback image)."""
+        if not track.samples:
+            return None
+        best = max(
+            track.samples,
+            key=lambda s: float((s.bbox[2] - s.bbox[0]) * (s.bbox[3] - s.bbox[1])) * max(0.1, float(s.conf)),
+        )
+        frame = src.get(best.pts)
+        if frame is None:
+            return None
+        H, W = frame.shape[:2]
+        x0, y0, x1, y1 = [float(v) for v in best.bbox]
+        w, h = max(1.0, x1 - x0), max(1.0, y1 - y0)
+        X0 = max(0, int(x0 - 0.15 * w))
+        Y0 = max(0, int(y0 - 0.10 * h))
+        X1 = min(W, int(x1 + 0.15 * w))
+        Y1 = min(H, int(y1 + 0.10 * h))
+        crop = frame[Y0:Y1, X0:X1]
+        return crop.copy() if crop.size else None
+
+    @staticmethod
+    def _dedup_clip_tracks(
+        entries: list[dict[str, Any]],
+        emb_arrays: dict[str, np.ndarray],
+        sim_thresh: float = 0.50,
+        max_faces: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Merge duplicate tracks of the same person within one video using AdaFace cosine similarity."""
+        n = len(entries)
+        if n <= 1:
+            return entries
+        parent = list(range(n))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a: int, b: int) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        tmpls: dict[int, np.ndarray] = {}
+        for i, e in enumerate(entries):
+            tk = e.get("template_key")
+            if tk and tk in emb_arrays:
+                v = emb_arrays[tk].astype(np.float32)
+                norm = float(np.linalg.norm(v))
+                if norm > 0:
+                    tmpls[i] = v / norm
+
+        idxs = sorted(tmpls.keys())
+        for ii in range(len(idxs)):
+            i = idxs[ii]
+            vi = tmpls[i]
+            for jj in range(ii + 1, len(idxs)):
+                j = idxs[jj]
+                if float(np.dot(vi, tmpls[j])) >= sim_thresh:
+                    union(i, j)
+
+        groups: dict[int, list[int]] = {}
+        for i in range(n):
+            groups.setdefault(find(i), []).append(i)
+
+        merged: list[dict[str, Any]] = []
+        for member_idxs in groups.values():
+            if len(member_idxs) == 1:
+                merged.append(entries[member_idxs[0]])
+                continue
+            # Pick canonical track with highest searchable face count / best face score.
+            canon_i = max(
+                member_idxs,
+                key=lambda i: (
+                    sum(1 for f in entries[i]["faces"] if f.get("searchable")),
+                    max((f.get("total", 0.0) for f in entries[i]["faces"]), default=0.0),
+                ),
+            )
+            canon = dict(entries[canon_i])
+            # Union all timestamp segments in chronological order.
+            segs: list[dict[str, float]] = []
+            for i in member_idxs:
+                segs.extend(entries[i].get("segments") or [])
+            segs.sort(key=lambda s: s["t_start"])
+            canon["segments"] = segs
+            canon["merged_track_nos"] = [entries[i]["track_no"] for i in member_idxs if i != canon_i]
+            # Pool faces across merged tracks and keep the sharpest / highest-scoring ones.
+            pooled_faces = [f for i in member_idxs for f in entries[i].get("faces", [])]
+            pooled_faces.sort(key=lambda f: (1 if f.get("searchable") else 0, float(f.get("total", 0.0))), reverse=True)
+            canon["faces"] = pooled_faces[:max_faces]
+            # Recompute merged template from all pooled searchable embeddings.
+            vec_list, tot_list = [], []
+            for f in canon["faces"]:
+                ek = f.get("emb_key")
+                if f.get("searchable") and ek and ek in emb_arrays:
+                    vec_list.append(emb_arrays[ek].astype(np.float32))
+                    tot_list.append(float(f.get("total", 50.0)))
+            if vec_list:
+                t_vec, _ = emb.template(np.stack(vec_list), tot_list)
+                t_key = f"t{canon['track_no']}_tmpl"
+                emb_arrays[t_key] = t_vec.astype(np.float32)
+                canon["template_key"] = t_key
+            if not canon.get("body_file"):
+                for i in member_idxs:
+                    if entries[i].get("body_file"):
+                        canon["body_file"] = entries[i]["body_file"]
+                        break
+            stats = dict(canon.get("stats") or {})
+            stats["segments"] = segs
+            stats["merged_from"] = canon["merged_track_nos"]
+            canon["stats"] = stats
+            merged.append(canon)
+        return merged
+
     def _run_index(self, job: dict[str, Any], job_dir: Path) -> Path:
         job_id = int(job["job_id"])
         meta_in = job["meta"]
@@ -196,8 +313,11 @@ class RemoteWorker:
                     focus=None,
                 )
 
-        min_h = 12.0 * float(self.cfg.quality.iod_min_px)
+        # Lower cutoff so distant/smaller faces still get checked, AND save a body fallback for EVERY track.
+        min_h = max(90.0, 6.0 * float(self.cfg.quality.iod_min_px))
         big = [t for t in tracks if t.source == "face" or max(s.bbox[3] - s.bbox[1] for s in t.samples) >= min_h]
+        small = [t for t in tracks if t not in big]
+        max_show = int(self.cfg.search.faces_per_track)
 
         emb_arrays: dict[str, np.ndarray] = {}
         track_entries: list[dict[str, Any]] = []
@@ -206,6 +326,27 @@ class RemoteWorker:
         with FrameSource(video_path, rot) as src, zipfile.ZipFile(
             zip_path, "w", compression=zipfile.ZIP_DEFLATED
         ) as zf:
+            # 1) Save fallback body crop for small tracks so NO detected person is ever blank.
+            for pt in small:
+                body_arc = None
+                bc = self._extract_body_crop(src, pt)
+                if bc is not None:
+                    body_arc = f"body/t{pt.track_id}.jpg"
+                    zf.writestr(body_arc, _encode_jpg(bc))
+                segs = [{"t_start": round(float(pt.t_start), 2), "t_end": round(float(pt.t_end), 2)}]
+                track_entries.append(
+                    {
+                        "track_no": pt.track_id,
+                        "face_visible_frac": 0.0,
+                        "body_file": body_arc,
+                        "segments": segs,
+                        "stats": {"segments": segs, "note": "body only (face too small)"},
+                        "template_key": None,
+                        "faces": [],
+                    }
+                )
+
+            # 2) Run dense face pass on eligible tracks (full frame rate by default in config).
             dense_res = (
                 dense_pass(
                     src,
@@ -220,17 +361,28 @@ class RemoteWorker:
             )
 
             for i, pt in enumerate(big):
-                self.progress(job_id, 0.75 + 0.20 * i / max(1, len(big)), f"scoring track {i + 1}/{len(big)}")
+                self.progress(job_id, 0.75 + 0.18 * i / max(1, len(big)), f"scoring track {i + 1}/{len(big)}")
                 obs, stats = dense_res.pop(pt.track_id)
-                obs = prefilter(obs, max(60, 12 * int(self.cfg.search.faces_per_track)))
+                # Larger time-stratified pool so sharp frontal moments are never starved.
+                obs = prefilter(obs, max(180, 30 * max_show))
                 scored = score_faces(obs, self.registry, self.cfg) if obs else []
-                picks = select_best(
-                    scored,
-                    int(self.cfg.search.faces_per_track),
-                    float(self.cfg.select.min_gap_s),
-                    only_searchable=True,
-                )
-                show = picks or select_best(scored, 1, 0.0)
+                picks = select_best(scored, max_show, float(self.cfg.select.min_gap_s), only_searchable=True)
+                # For human viewing: show searchable best faces topped up with best non-searchable faces.
+                all_best = select_best(scored, max_show, float(self.cfg.select.min_gap_s), only_searchable=False)
+                seen_pts = {round(sf.obs.pts, 3) for sf in picks}
+                show = list(picks)
+                for sf in all_best:
+                    if len(show) >= max_show:
+                        break
+                    if round(sf.obs.pts, 3) not in seen_pts:
+                        show.append(sf)
+                        seen_pts.add(round(sf.obs.pts, 3))
+
+                body_arc = None
+                bc = self._extract_body_crop(src, pt)
+                if bc is not None:
+                    body_arc = f"body/t{pt.track_id}.jpg"
+                    zf.writestr(body_arc, _encode_jpg(bc))
 
                 vecs = None
                 tmpl_key = None
@@ -293,20 +445,31 @@ class RemoteWorker:
                         }
                     )
 
+                segs = [{"t_start": round(float(pt.t_start), 2), "t_end": round(float(pt.t_end), 2)}]
                 track_entries.append(
                     {
                         "track_no": pt.track_id,
                         "face_visible_frac": stats.face_visible_frac,
+                        "body_file": body_arc,
+                        "segments": segs,
                         "stats": {
                             "frames": stats.frames,
                             "frames_with_face": stats.frames_with_face,
                             "faces_scored": len(scored),
                             "searchable": sum(1 for f in scored if f.q.searchable),
+                            "segments": segs,
                         },
                         "template_key": tmpl_key,
                         "faces": faces_out,
                     }
                 )
+
+            # 3) Deduplicate same person across multiple timestamps inside this clip.
+            sim_thresh = float((self.cfg.get("dedup") or {}).get("face_sim", 0.50))
+            before_n = len(track_entries)
+            track_entries = self._dedup_clip_tracks(track_entries, emb_arrays, sim_thresh=sim_thresh, max_faces=max_show)
+            if len(track_entries) < before_n:
+                log.info("Deduplicated clip %s: %d -> %d unique people (sim>=%.2f)", clip_id, before_n, len(track_entries), sim_thresh)
 
             ebuf = io.BytesIO()
             np.savez(ebuf, **emb_arrays)

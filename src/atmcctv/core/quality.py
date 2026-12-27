@@ -319,17 +319,51 @@ def score_faces(
     return out
 
 
-def prefilter(obs: list[FaceObs], n: int) -> list[FaceObs]:
-    """The n most promising observations (confidence x IOD x bounded sharpness), kept in time order."""
+def prefilter(obs: list[FaceObs], n: int, n_bins: int = 8) -> list[FaceObs]:
+    """Select the n most promising observations using time-stratified buckets.
+
+    Each observation is ranked by `confidence * min(60, IOD) * sqrt(clamp(lap_var, 10, 400)/100)`.
+    Splitting the track across time bins guarantees that a cluster of close-up side views cannot
+    starve a slightly smaller, sharper frontal frame from another moment in the clip.
+    """
     if len(obs) <= n:
         return obs
-    key = []
+    scores = []
     for o in obs:
         iod = min(60.0, float(np.linalg.norm(o.lmk5[1] - o.lmk5[0])))
         sharp = math.sqrt(max(10.0, min(400.0, laplacian_var(o.aligned))) / 100.0)
-        key.append(o.det_conf * iod * sharp)
-    keep = sorted(np.argsort(key)[::-1][:n])
-    return [obs[i] for i in keep]
+        scores.append(o.det_conf * iod * sharp)
+
+    t_vals = [float(o.pts) for o in obs]
+    t_min, t_max = min(t_vals), max(t_vals)
+    span = t_max - t_min
+    if span <= 1e-3 or n_bins <= 1:
+        keep = sorted(np.argsort(scores)[::-1][:n])
+        return [obs[i] for i in keep]
+
+    bins: list[list[int]] = [[] for _ in range(n_bins)]
+    for i, t in enumerate(t_vals):
+        b = min(n_bins - 1, int((t - t_min) / span * n_bins))
+        bins[b].append(i)
+    for b in bins:
+        b.sort(key=lambda idx: -scores[idx])
+
+    chosen: list[int] = []
+    chosen_set: set[int] = set()
+    per_bin = max(1, n // max(1, sum(1 for b in bins if b)))
+    for b in bins:
+        for idx in b[:per_bin]:
+            if len(chosen) >= n:
+                break
+            chosen.append(idx)
+            chosen_set.add(idx)
+
+    if len(chosen) < n:
+        rest = sorted((i for i in range(len(obs)) if i not in chosen_set), key=lambda idx: -scores[idx])
+        chosen.extend(rest[: n - len(chosen)])
+
+    chosen.sort()
+    return [obs[i] for i in chosen]
 
 
 def score_with_oom_retry(obs: list[FaceObs], ctx, progress) -> list[ScoredFace]:

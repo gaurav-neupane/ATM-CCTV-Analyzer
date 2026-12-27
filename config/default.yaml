@@ -101,12 +101,15 @@ dense:
   pad_s: 2.0
   upper_body_frac: 0.45
   margin: 0.15
-  face_conf: 0.45
-  face_input_size: 320     # SCRFD input size for tight upper-body crops (set 640 for very distant faces)
-  min_iod_skip: 8.0        # skip microscopic detections before align/crop copies
+  face_conf: 0.28            # lower threshold for better recall on dark/angled/blurry CCTV faces
+  face_input_size: 480       # balanced SCRFD crop size for both fascia and lobby footage
+  min_iod_skip: 8.0          # skip microscopic detections before align/crop copies
   max_anchor_dist: 0.35
   batch: 32
   hold_s: 0.4
+
+dedup:
+  face_sim: 0.50             # merge duplicate tracks of the same person within one video
 
 quality:
   weights: {fiqa: 0.30, sharpness: 0.15, pose: 0.15, illumination: 0.10, occlusion: 0.15, resolution: 0.15}
@@ -125,7 +128,7 @@ select:
   min_gap_s: 0.5
 
 search:
-  gallery_frame_step: 2
+  gallery_frame_step: 1      # check every frame so the sharpest pause frame is not skipped
   faces_per_track: 5
   min_visible_frac: 0.5
   bands: {strong: null, possible: null, weak: null}   # set by calibrate.py; defaults applied in code when null

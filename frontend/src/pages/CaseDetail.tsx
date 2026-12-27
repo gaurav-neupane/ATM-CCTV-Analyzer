@@ -117,14 +117,18 @@ function ClipList({ caseId, clips }: { caseId: string; clips: ClipOut[] }) {
           <li key={c.id} className="py-3 first:pt-0 last:pb-0">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
               <div className="min-w-0 flex-1">
-                <div className="truncate font-medium">{c.orig_name}</div>
-                <div className="text-xs text-muted">{c.kind === "transaction" ? t("transactionClip") : t("galleryClip")}</div>
+                <Link to={`/cases/${caseId}/clips/${c.id}`} className={`${link} block truncate font-medium`}>
+                  {c.orig_name}
+                </Link>
+                <div className="text-xs text-muted">{c.n_tracks} {c.n_tracks === 1 ? "person" : "people"} detected</div>
               </div>
               <StatusChip status={c.status} />
-              {tm ? <Badge tone="green">{t("timeSet")}</Badge> : <Badge tone="amber">{t("timeNotSet")}</Badge>}
               <div className="flex items-center gap-1">
+                <Link to={`/cases/${caseId}/clips/${c.id}`} className={buttonClass("primary", "sm")}>
+                  View People
+                </Link>
                 <Link to={`/clips/${c.id}/setup`} className={buttonClass("outline", "sm")}>
-                  {c.kind === "transaction" ? t("setUpBtn") : t("open")}
+                  Setup
                 </Link>
                 {can("investigator") && ["tracked", "indexed"].includes(c.status) && (
                   <Button size="sm" variant="ghost" onClick={() => reindex.mutate([c.id])} title={t("indexForSearchTitle")}>

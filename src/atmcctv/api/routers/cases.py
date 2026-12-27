@@ -156,7 +156,10 @@ async def upload_clip(
         )
         w.add(c)
         w.flush()
-        j = enqueue(w, "ingest", {"clip_id": c.id}, case_id=case_id, user_id=u.id)
+        cfg = get_config()
+        use_journal = bool((cfg.get("pipeline") or {}).get("use_journal", False))
+        first_job = "ingest" if use_journal else "coarse"
+        j = enqueue(w, first_job, {"clip_id": c.id}, case_id=case_id, user_id=u.id)
         audit.append(
             w,
             "clip_uploaded",

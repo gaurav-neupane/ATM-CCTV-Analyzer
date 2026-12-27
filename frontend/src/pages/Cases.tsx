@@ -6,8 +6,7 @@ import { fmtErr, get, post } from "../api/client";
 import type { CaseOut } from "../api/types";
 import { useAuth } from "../auth";
 import { StatusChip } from "../components/face";
-import { Badge, Button, buttonClass, Card, Dialog, Empty, ErrorBox, Input, Label, link, PageHeader, Spinner, th, tr } from "../components/ui";
-import { VideoFaceSearchBox } from "../components/VideoFaceSearchBox";
+import { Button, buttonClass, Card, Dialog, Empty, ErrorBox, Input, Label, link, PageHeader, Spinner, th, tr } from "../components/ui";
 import { useI18n } from "../i18n";
 
 function NewCaseDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -61,6 +60,58 @@ function NewCaseDialog({ open, onClose }: { open: boolean; onClose: () => void }
   );
 }
 
+function InlineCreateCase() {
+  const { can } = useAuth();
+  const { t } = useI18n();
+  const [ref_no, setRef] = useState("");
+  const [title, setTitle] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const qc = useQueryClient();
+  const nav = useNavigate();
+  const caseSchema = z.object({
+    ref_no: z.string().trim().min(1, t("errRefReq")).max(64),
+    title: z.string().trim().min(1, t("errTitleReq")).max(200),
+  });
+  const m = useMutation({
+    mutationFn: (b: { ref_no: string; title: string }) => post<CaseOut>("/cases", b),
+    onSuccess: (c) => {
+      qc.invalidateQueries({ queryKey: ["cases"] });
+      setRef("");
+      setTitle("");
+      setErr(null);
+      nav(`/cases/${c.id}`);
+    },
+    onError: (e) => setErr(fmtErr(e)),
+  });
+  if (!can("investigator")) return <div className="text-xs text-muted">{t("noCasesViewer")}</div>;
+  return (
+    <form
+      className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_2fr_auto] sm:items-end"
+      onSubmit={(e) => {
+        e.preventDefault();
+        const v = caseSchema.safeParse({ ref_no, title });
+        if (!v.success) return setErr(v.error.issues[0].message);
+        m.mutate(v.data);
+      }}
+    >
+      <div>
+        <Label>{t("caseRefLabel")}</Label>
+        <Input value={ref_no} onChange={(e) => setRef(e.target.value)} placeholder={t("caseRefPlaceholder")} />
+      </div>
+      <div>
+        <Label>{t("titleLabel")}</Label>
+        <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t("titlePlaceholder")} />
+      </div>
+      <Button disabled={m.isPending}>{t("create")}</Button>
+      {err && (
+        <div className="sm:col-span-3">
+          <ErrorBox error={err} />
+        </div>
+      )}
+    </form>
+  );
+}
+
 export default function Cases() {
   const { can } = useAuth();
   const { t } = useI18n();
@@ -80,21 +131,8 @@ export default function Cases() {
           </div>
         }
       />
-      <Card
-        title={
-          <div className="flex items-center gap-2">
-            <span>{t("faceSearchTitle")}</span>
-            <Badge tone="accent">AdaFace · Milvus</Badge>
-          </div>
-        }
-        description={t("faceSearchCardDesc")}
-        actions={
-          <Link to="/face-search" className={buttonClass("ghost", "sm")}>
-            {t("faceSearchOpenPage")} →
-          </Link>
-        }
-      >
-        <VideoFaceSearchBox compact />
+      <Card title={t("newCaseTitle")} description="Enter a Case ID and title first, then upload multiple videos inside the case.">
+        <InlineCreateCase />
       </Card>
       <Card>
         {q.isLoading && <Spinner />}
