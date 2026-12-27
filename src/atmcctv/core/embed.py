@@ -13,7 +13,13 @@ class NotEmbeddable(ValueError):
 
 
 def embed(
-    registry, aligned: list[np.ndarray], *, enhanced: list[bool], searchable: list[bool], batch: int = 32
+    registry,
+    aligned: list[np.ndarray],
+    *,
+    enhanced: list[bool],
+    searchable: list[bool],
+    batch: int = 32,
+    tta_flip: bool = True,
 ) -> np.ndarray:
     if len(aligned) != len(enhanced) or len(aligned) != len(searchable):
         raise ValueError("aligned/enhanced/searchable length mismatch")
@@ -24,6 +30,12 @@ def embed(
     if not aligned:
         return np.zeros((0, 512), np.float32)
     m = registry.recognizer()
+    if tta_flip:
+        blobs = [m.preprocess(a) for a in aligned] + [m.preprocess(a[:, ::-1, :].copy()) for a in aligned]
+        outs = registry.run_batched(m.session, m.input_name, m.output_names, blobs, batch)
+        e_all = np.stack([np.asarray(o, np.float32).ravel() for o in outs])
+        n = len(aligned)
+        return l2n(e_all[:n] + e_all[n:])
     blobs = [m.preprocess(a) for a in aligned]
     outs = registry.run_batched(m.session, m.input_name, m.output_names, blobs, batch)
     e = np.stack([np.asarray(o, np.float32).ravel() for o in outs])
@@ -40,10 +52,25 @@ def l2n(x: np.ndarray) -> np.ndarray:
     return x / n
 
 
-def template(embs: np.ndarray, totals: list[float]) -> tuple[np.ndarray, list[float]]:
-    """t = normalise(sum w_i e_i), w_i = (total_i/100)^2."""
+def template(
+    embs: np.ndarray, totals: list[float], outlier_sim: float | None = 0.20
+) -> tuple[np.ndarray, list[float]]:
+    """t = normalise(sum w_i e_i), w_i = (total_i/100)^2.
+
+    When at least 3 embeddings are given and `outlier_sim` is set, embeddings whose
+    median cosine similarity to the other embeddings falls below `outlier_sim` are
+    zero-weighted to guard against ID-switch contamination in crowded scenes.
+    """
     w = np.array([(t / 100.0) ** 2 for t in totals], np.float32)
     if len(embs) == 0:
         raise ValueError("no embeddings for template")
+    if outlier_sim is not None and len(embs) >= 3:
+        e_norm = l2n(embs)
+        sim = e_norm @ e_norm.T
+        np.fill_diagonal(sim, np.nan)
+        med = np.nanmedian(sim, axis=1)
+        keep = med >= float(outlier_sim)
+        if keep.any() and not keep.all():
+            w = np.where(keep, w, 0.0)
     t = (w[:, None] * embs).sum(0)
     return l2n(t), w.tolist()

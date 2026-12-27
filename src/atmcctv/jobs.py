@@ -561,7 +561,13 @@ def h_timemap(payload: dict, ctx: Ctx) -> dict:
     return {"method": tm.method if tm else None, "reads": len(reads), "relinked": relink}
 
 
+def _use_journal(cfg) -> bool:
+    return bool((cfg.get("pipeline") or {}).get("use_journal", False))
+
+
 def _refresh_txn_pts(s: Session, clip: Clip, ctx: Ctx) -> int:
+    if not _use_journal(ctx.cfg):
+        return 0
     n = 0
     for t in s.exec(select(Transaction).where(Transaction.clip_id == clip.id)).all():
         t.t_txn_pts = _txn_pts(t, clip)
@@ -599,9 +605,13 @@ def h_coarse(payload: dict, ctx: Ctx) -> dict:
         clip.status = "tracking"
         atm = _atm(s, clip)
         cam = _camera(atm)
-        # When appearance descriptions are enabled, scan the full clip so people outside transaction
-        # windows are also tracked, described for search, and audited in episodes.
-        focus = None if bool((cfg.get("appearance") or {}).get("enabled", True)) else _txn_focus(s, clip, cfg)
+        use_journal = _use_journal(cfg)
+        # Journal-free default: always scan the full clip so every person is tracked, indexed, and described.
+        focus = (
+            _txn_focus(s, clip, cfg)
+            if use_journal and not bool((cfg.get("appearance") or {}).get("enabled", True))
+            else None
+        )
     capture: dict = {}
     with _clip_src(clip) as src:
         tracks, meta = coarse_pass(src, ctx.registry, cfg, cam, progress=ctx.progress, focus=focus, capture=capture)
@@ -655,7 +665,7 @@ def h_coarse(payload: dict, ctx: Ctx) -> dict:
         )
         if bool((cfg.get("appearance") or {}).get("enabled", True)) and (n_prof or written["episodes"]):
             ctx.enqueue("describe", {"clip_id": clip.id}, case_id=clip.case_id)
-        if clip.kind == "gallery":
+        if clip.kind == "gallery" or not _use_journal(cfg):
             ctx.enqueue("index", {"clip_id": clip.id}, case_id=clip.case_id)
         else:
             for t in s.exec(select(Transaction).where(Transaction.clip_id == clip.id)).all():

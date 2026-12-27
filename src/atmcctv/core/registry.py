@@ -73,18 +73,41 @@ class ModelRegistry:
                 f"runtime (pip install nvidia-cudnn-cu12), or set models.require_gpu=false."
             )
 
-    def _ort_providers(self) -> list[str]:
+    def _ort_session_options(self):
+        import onnxruntime as ort
+
+        so = ort.SessionOptions()
+        if bool(self.cfg.models.get("ort_graph_opt", True)):
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        return so
+
+    def _ort_providers(self) -> list:
         self.torch  # noqa: B018  (DLL preload)
         import onnxruntime as ort
 
         avail = ort.get_available_providers()
+        providers: list = []
+        if bool(self.cfg.models.get("trt_ep", False)) and "TensorrtExecutionProvider" in avail:
+            cache_dir = self.mdir / "trt_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            providers.append(
+                (
+                    "TensorrtExecutionProvider",
+                    {
+                        "trt_fp16_enable": bool(self.cfg.models.half),
+                        "trt_engine_cache_enable": True,
+                        "trt_engine_cache_path": str(cache_dir),
+                    },
+                )
+            )
         if "CUDAExecutionProvider" in avail:
             try:
                 ort.preload_dlls()
             except Exception:
                 pass
-            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        return ["CPUExecutionProvider"]
+            providers.append("CUDAExecutionProvider")
+        providers.append("CPUExecutionProvider")
+        return providers
 
     def _get(self, name: str, factory):
         with self._lock:
@@ -255,7 +278,7 @@ class ModelRegistry:
             p = self.mdir / self.cfg.models.gfpgan
             if not p.exists():
                 raise FileNotFoundError(f"{p} missing: run scripts/download_models.py")
-            s = ort.InferenceSession(str(p), providers=self._ort_providers())
+            s = ort.InferenceSession(str(p), sess_options=self._ort_session_options(), providers=self._ort_providers())
             self.providers["gfpgan"] = s.get_providers()[0]
             self.files["gfpgan"] = p.name
             return s
@@ -267,13 +290,19 @@ class ModelRegistry:
     def run_batched(
         session, input_name: str, output_names: list[str], blobs: list[np.ndarray], batch: int
     ) -> list[np.ndarray]:
-        """Run an ONNX session over (1,C,H,W) blobs in batches; returns first output per item."""
+        """Run an ONNX session over (1,C,H,W) blobs in batches; returns first output per item.
+
+        Automatically matches the model's input dtype (float16 or float32) so FP16-converted
+        ONNX weights run natively without caller changes.
+        """
         out: list[np.ndarray] = []
-        dyn = not isinstance(session.get_inputs()[0].shape[0], int)
+        inp = session.get_inputs()[0]
+        dyn = not isinstance(inp.shape[0], int)
         if not dyn:
             batch = 1
+        dtype = np.float16 if "float16" in str(inp.type).lower() else np.float32
         for i in range(0, len(blobs), batch):
-            x = np.concatenate(blobs[i : i + batch], axis=0).astype(np.float32)
+            x = np.concatenate(blobs[i : i + batch], axis=0).astype(dtype, copy=False)
             y = session.run(output_names[:1], {input_name: x})[0]
             out.extend(list(y))
         return out

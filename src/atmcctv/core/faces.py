@@ -205,6 +205,20 @@ def dense_pass(
     last_box: dict[int, np.ndarray | None] = {tid: None for tid in spans}
     next_fid = {tid: 0 for tid in spans}
     max_d = float(cfg.dense.max_anchor_dist)
+    min_iod_skip = float(cfg.dense.get("min_iod_skip", 8.0))
+    dense_sz = int(cfg.dense.get("face_input_size", 320))
+    fdet_lock = getattr(registry, "_lock", None)
+    fdet_size = None
+    if dense_sz > 0 and hasattr(fdet, "input_size"):
+        if fdet_lock is not None:
+            fdet_lock.acquire()
+        try:
+            fdet_size = fdet.input_size
+            fdet.input_size = (dense_sz, dense_sz)
+        except Exception:
+            if fdet_lock is not None:
+                fdet_lock.release()
+            raise
     total = max(1, int(sum(max(0.0, b - a) for a, b in windows) * src.fps / step))
     n_threads = max(1, int(cfg.coarse.get("face_threads", 2)))
     pool = ThreadPoolExecutor(max_workers=n_threads, thread_name_prefix="dense-faces") if len(spans) > 1 else None
@@ -260,6 +274,8 @@ def dense_pass(
                     continue
                 d, b = best
                 lmk = d.landmarks + np.array([x0, y0])
+                if float(np.linalg.norm(lmk[1] - lmk[0])) < min_iod_skip:
+                    continue
                 # face-level IoU identity for temporal consistency
                 lb = last_box[tid]
                 if lb is None or iou(lb, b) < 0.2:
@@ -295,6 +311,12 @@ def dense_pass(
     finally:
         if pool:
             pool.shutdown(wait=True)
+        if fdet_size is not None:
+            try:
+                fdet.input_size = fdet_size
+            finally:
+                if fdet_lock is not None:
+                    fdet_lock.release()
 
     for tid, (obs, stats) in out.items():
         ids = face_ids[tid]

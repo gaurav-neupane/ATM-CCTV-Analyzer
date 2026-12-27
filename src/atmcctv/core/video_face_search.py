@@ -15,7 +15,7 @@ from ..media.probe import FrameSource, ingest
 from . import embed as emb
 from .detview import detview
 from .faces import dense_pass
-from .index import FACES, MAX_LIMIT, FaceIndex, band_of, effective_bands
+from .index import FaceIndex, band_of, effective_bands
 from .persons import FACE_TRACK_OFFSET, coarse_pass, iod_from_lmk, iou
 from .quality import prefilter, score_with_oom_retry
 from .select import select_best
@@ -228,24 +228,27 @@ def run_video_face_search(search_id: str, ctx) -> dict:
         for entry, q_tmpl in track_entries:
             if q_tmpl is None or (n_faces_idx == 0 and n_tmpl_idx == 0):
                 continue
-            raw = idx.search(q_tmpl, f2t, k_faces=max(2000, n_faces_idx))
             face_sims: dict[int, float] = {}
-            if n_faces_idx:
-                fhits = idx.c.search(
-                    FACES,
-                    data=[q_tmpl.astype(np.float32).ravel().tolist()],
-                    anns_field="vector",
-                    limit=min(max(2000, n_faces_idx), n_faces_idx, MAX_LIMIT),
-                    search_params={"metric_type": "IP"},
-                    output_fields=["id"],
-                )[0]
-                face_sims = {int(h["id"]): float(h["distance"]) for h in fhits}
+            raw = idx.search(q_tmpl, f2t, k_faces=max(2000, n_faces_idx), face_sims_out=face_sims)
+
+            # Collect all candidate top_face_ids across matches to avoid N+1 DB lookups.
+            ranked = [
+                (tid, r)
+                for tid, r in sorted(raw.items(), key=lambda kv: -kv[1]["score"])
+                if float(r["score"]) >= MIN_STORE_SCORE and tid in tracks_by_id
+            ]
+            all_top_fids = {
+                int(fid) for _tid, r in ranked[:MAX_MATCHES_PER_TRACK * 2] for fid in r.get("top_face_ids", [])
+            }
+            faces_by_id: dict[int, FaceRow] = {}
+            if all_top_fids:
+                faces_by_id = {
+                    f.id: f for f in s.exec(select(FaceRow).where(FaceRow.id.in_(list(all_top_fids)))).all()
+                }
 
             matches: list[dict] = []
-            for tid, r in sorted(raw.items(), key=lambda kv: -kv[1]["score"]):
+            for tid, r in ranked:
                 score = float(r["score"])
-                if score < MIN_STORE_SCORE:
-                    continue
                 tr = tracks_by_id.get(tid)
                 if not tr:
                     continue
@@ -255,8 +258,7 @@ def run_video_face_search(search_id: str, ctx) -> dict:
                 case = cases_by_id.get(clip.case_id)
 
                 top_fids = list(r.get("top_face_ids", []))
-                top_rows = [s.get(FaceRow, fid) for fid in top_fids]
-                top_rows = [f for f in top_rows if f is not None]
+                top_rows = [faces_by_id[fid] for fid in top_fids if fid in faces_by_id]
                 if not top_rows:
                     top_rows = s.exec(
                         select(FaceRow)

@@ -25,7 +25,7 @@ from ..settings import ROOT, get_config, secret_key
 from .atm_files import sync_atm_files
 from .auth import hash_password
 from .deps import APIError
-from .routers import analysis, appearance, atms, auth_users, cases, clips, misc, recon, search
+from .routers import analysis, appearance, atms, auth_users, cases, clips, misc, recon, search, worker_bridge
 
 log = logging.getLogger("atmcctv.api")
 
@@ -119,6 +119,8 @@ def create_app() -> FastAPI:
         misc.router,
     ):
         app.include_router(r, prefix="/api")
+
+    app.include_router(worker_bridge.router, prefix="/internal/worker")
 
     @app.get("/api/health", tags=["meta"])
     def health() -> dict:

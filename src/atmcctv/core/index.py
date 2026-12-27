@@ -245,8 +245,18 @@ class FaceIndex:
             if track_ids:
                 self.c.delete(TEMPLATES, ids=[int(i) for i in track_ids])
 
-    def search(self, q: np.ndarray, face_to_track: dict[int, int], k_faces: int = 2000) -> dict[int, dict]:
-        """Return {track_id: {score, template_sim, top3_mean, top_face_ids}} for every indexed track."""
+    def search(
+        self,
+        q: np.ndarray,
+        face_to_track: dict[int, int],
+        k_faces: int = 2000,
+        face_sims_out: dict[int, float] | None = None,
+    ) -> dict[int, dict]:
+        """Return {track_id: {score, template_sim, top3_mean, top_face_ids}} for every indexed track.
+
+        When `face_sims_out` is provided, it is populated with `{face_id: similarity}` from the
+        same face search pass so callers do not need to query the `faces` collection twice.
+        """
         qv = _vec(q, DIM)
         out: dict[int, dict] = {}
         n_t = self.templates.ntotal
@@ -274,10 +284,13 @@ class FaceIndex:
             per: dict[int, list[tuple[float, int]]] = {}
             for h in r[0]:
                 fid = int(h["id"])
+                dist = float(h["distance"])
+                if face_sims_out is not None:
+                    face_sims_out[fid] = dist
                 tid = face_to_track.get(fid)
                 if tid is None:
                     continue
-                per.setdefault(tid, []).append((float(h["distance"]), fid))
+                per.setdefault(tid, []).append((dist, fid))
             for tid, lst in per.items():
                 lst.sort(reverse=True)
                 top = lst[:3]

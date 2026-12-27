@@ -5,10 +5,17 @@ Only detectors see this view. Scoring, crops and evidence always use original pi
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import cv2
 import numpy as np
 
 _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+
+
+@lru_cache(maxsize=8)
+def _gamma_lut(gamma: float) -> np.ndarray:
+    return (np.power(np.arange(256) / 255.0, gamma) * 255.0).clip(0, 255).astype(np.uint8)
 
 
 def needs_correction(img: np.ndarray, dark_mean: float, backlight_spread: float) -> bool:
@@ -22,8 +29,7 @@ def correct(img: np.ndarray, gamma: float = 0.6) -> np.ndarray:
     lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
     lab[..., 0] = _CLAHE.apply(lab[..., 0])
     out = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
-    lut = (np.power(np.arange(256) / 255.0, gamma) * 255.0).clip(0, 255).astype(np.uint8)
-    return cv2.LUT(out, lut)
+    return cv2.LUT(out, _gamma_lut(round(float(gamma), 6)))
 
 
 def detview(img: np.ndarray, cfg) -> tuple[np.ndarray, bool]:

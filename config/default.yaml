@@ -7,6 +7,9 @@
   cors_origins: ["http://127.0.0.1:5173", "http://localhost:5173"]
   token_hours: 8
 
+pipeline:
+  use_journal: false         # false = scan full clip & auto-index every person (no ATM transaction journal)
+
 models:
   person_pose: yolo26s-pose.pt
   face_detector: scrfd_10g
@@ -16,6 +19,8 @@ models:
   parser: parsing_resnet18
   gfpgan: gfpgan_1.4.onnx
   half: true
+  trt_ep: false              # opt-in TensorRT EP (FP16 + engine cache) when tensorrt runtime is installed
+  ort_graph_opt: true        # enable ONNX Runtime ORT_ENABLE_ALL graph optimizations
   require_gpu: true
 
 ingest:
@@ -50,6 +55,7 @@ coarse:
   batch: 16                # pose frames per GPU batch in the tracked pass (BoT-SORT still runs frame by frame)
   ghost_filter: true       # ignore person boxes that never move (people printed on wall posters)
   face_track_conf: 0.45
+  face_threads: 2          # worker threads for concurrent SCRFD calls
   two_stage: true          # light presence scan first, tracked pose+face pass only where a person is seen
   presence: motion         # stage-1 finder: motion (detector only on changed frames + heartbeat) | scan (every frame)
   motion:                  # presence: motion (core/presence.py, teammate v5 values)
@@ -69,7 +75,6 @@ coarse:
     bg_alpha: 0.03         # background update rate on frames without motion
     bg_alpha_empty: 0.05   # ... and on triggered frames with no person and little motion
   prescan_fps: 1.0         # the prescan_* keys below are used by presence: scan; motion uses conf/imgsz/min_h/width
-  prescan_conf: 0.20
   prescan_conf: 0.20
   prescan_imgsz: 480
   prescan_width: 960       # FFmpeg-scaled frame width for the light scan
@@ -97,6 +102,8 @@ dense:
   upper_body_frac: 0.45
   margin: 0.15
   face_conf: 0.45
+  face_input_size: 320     # SCRFD input size for tight upper-body crops (set 640 for very distant faces)
+  min_iod_skip: 8.0        # skip microscopic detections before align/crop copies
   max_anchor_dist: 0.35
   batch: 32
   hold_s: 0.4

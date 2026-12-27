@@ -28,3 +28,29 @@ frontend/dist/
 
 Multi-View CCTV Face Reconstruction - gemini report.pdf
 ATM CCTV Forensic Analytics Architecture - gemini report.pdf
+
+# generated analysis docs (keep README.md and COLAB_SETUP.md)
+PIPELINE_ANALYSIS.md
+ADVANCED_OPTIMIZATIONS.md
+COLAB_HYBRID_ARCHITECTURE.md
+
+# screenshots & large binary / model / archive files
+feature-screenshots/
+*.onnx
+*.pt
+*.gguf
+*.safetensors
+*.zip
+*.tar.gz
+*.bak
+*.fp32.bak
+
+# local databases & scratch files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+/tmp/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

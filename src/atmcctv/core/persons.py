@@ -296,11 +296,19 @@ def coarse_pass(
     n_face_threads = max(1, int(cfg.coarse.get("face_threads", 2)))
     pool = ThreadPoolExecutor(max_workers=n_face_threads, thread_name_prefix="coarse-faces") if fascia else None
     fdet_size = None
+    fdet_lock = getattr(registry, "_lock", None)
     if fascia and W >= H and bool(cfg.coarse.get("face_aspect_input", True)):
         # SCRFD takes any input size (multiple of 32): match the frame's aspect ratio instead of letterboxing
         # into 640x640, so the same pixels are seen with ~40 % less padding work on 16:9 video.
-        fdet_size = fdet.input_size
-        fdet.input_size = (640, max(32, int(np.ceil(640.0 * H / W / 32.0)) * 32))
+        if fdet_lock is not None:
+            fdet_lock.acquire()
+        try:
+            fdet_size = fdet.input_size
+            fdet.input_size = (640, max(32, int(np.ceil(640.0 * H / W / 32.0)) * 32))
+        except Exception:
+            if fdet_lock is not None:
+                fdet_lock.release()
+            raise
 
     def faces_of(views: list[np.ndarray]):
         return list(pool.map(face_one, views))
@@ -398,7 +406,11 @@ def coarse_pass(
         if pool:
             pool.shutdown(wait=True)
         if fdet_size is not None:
-            fdet.input_size = fdet_size
+            try:
+                fdet.input_size = fdet_size
+            finally:
+                if fdet_lock is not None:
+                    fdet_lock.release()
 
     person_tracks = list(tracks.values())
     if fascia:

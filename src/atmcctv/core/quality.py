@@ -219,12 +219,58 @@ def _parse_batch(registry, crops: list[np.ndarray], batch: int) -> list[np.ndarr
     return masks
 
 
-def _pose(registry, crops: list[np.ndarray]) -> list[tuple[float, float, float]]:
+def _pose(registry, crops: list[np.ndarray], batch: int = 32) -> list[tuple[float, float, float]]:
     m = registry.head_pose()
+    # Batch via run_batched when the wrapper exposes dynamic ONNX session + postprocess hooks.
+    if all(hasattr(m, attr) for attr in ("session", "preprocess", "input_name", "output_names", "postprocess")):
+        try:
+            blobs = [m.preprocess(c) for c in crops]
+            outs = registry.run_batched(m.session, m.input_name, m.output_names, blobs, batch)
+            out: list[tuple[float, float, float]] = []
+            for o in outs:
+                r = m.postprocess(o)
+                out.append((float(r.yaw), float(r.pitch), float(r.roll)))
+            if len(out) == len(crops):
+                return out
+        except Exception as e:  # noqa: BLE001
+            log.debug("HeadPose batched path unavailable, falling back to per-crop estimate: %s", e)
     out = []
     for c in crops:
         r = m.estimate(c)
         out.append((float(r.yaw), float(r.pitch), float(r.roll)))
+    return out
+
+
+def _xseg_visible_frac(registry, crops: list[np.ndarray], indices: list[int], lmks: list[np.ndarray]) -> dict[int, float]:
+    """Run XSeg only on BiSeNet-unreliable crops to estimate visible face fraction."""
+    if not indices:
+        return {}
+    try:
+        xs = registry.xseg()
+    except Exception as e:  # noqa: BLE001
+        log.debug("XSeg unavailable for parse_unreliable fallback: %s", e)
+        return {}
+    out: dict[int, float] = {}
+    for i in indices:
+        try:
+            crop = crops[i]
+            m = xs.predict(crop) if hasattr(xs, "predict") else None
+            if m is None:
+                continue
+            mask = np.asarray(m, np.float32)
+            if mask.ndim == 3:
+                mask = mask[..., 0]
+            if mask.shape[:2] != crop.shape[:2]:
+                mask = cv2.resize(mask, (crop.shape[1], crop.shape[0]), interpolation=cv2.INTER_NEAREST)
+            poly = face_region_polygon(lmks[i])
+            hull = cv2.convexHull(poly.astype(np.int32))
+            region = np.zeros(mask.shape[:2], np.uint8)
+            cv2.fillConvexPoly(region, hull, 1)
+            vals = mask[region.astype(bool)]
+            if vals.size:
+                out[i] = clip01(float((vals > 0.5).mean()))
+        except Exception as e:  # noqa: BLE001
+            log.debug("XSeg fallback failed for face %d: %s", i, e)
     return out
 
 
@@ -241,12 +287,17 @@ def score_faces(
         crops = [o.face_crop for o in chunk]
         fq = _fiqa_batch(registry, [o.aligned for o in chunk], batch)
         masks = _parse_batch(registry, crops, batch)
-        poses = _pose(registry, crops)
-        for o, q, mk, (yaw, pitch, roll) in zip(chunk, fq, masks, poses):
-            lmk_crop = o.lmk5 - np.array(o.face_crop_origin, np.float32)
-            pm = parse_measures(mk, o.face_crop, lmk_crop)
+        poses = _pose(registry, crops, batch)
+        lmks_crop = [o.lmk5 - np.array(o.face_crop_origin, np.float32) for o in chunk]
+        pms = [parse_measures(mk, o.face_crop, lmk_c) for o, mk, lmk_c in zip(chunk, masks, lmks_crop)]
+        unrel_idx = [j for j, pm in enumerate(pms) if pm["parse_unreliable"]]
+        xseg_vis = _xseg_visible_frac(registry, crops, unrel_idx, lmks_crop) if unrel_idx else {}
+        for j, (o, q, pm, (yaw, pitch, roll)) in enumerate(zip(chunk, fq, pms, poses)):
             iod = float(np.linalg.norm(o.lmk5[1] - o.lmk5[0]))
-            vis = UNKNOWN_VISIBLE if pm["parse_unreliable"] else pm["visible_frac"]
+            if pm["parse_unreliable"]:
+                vis = xseg_vis.get(j, UNKNOWN_VISIBLE)
+            else:
+                vis = pm["visible_frac"]
             raw = {
                 "yaw": yaw,
                 "pitch": pitch,
@@ -269,10 +320,14 @@ def score_faces(
 
 
 def prefilter(obs: list[FaceObs], n: int) -> list[FaceObs]:
-    """The n most promising observations (detection confidence x inter-ocular distance), kept in time order."""
+    """The n most promising observations (confidence x IOD x bounded sharpness), kept in time order."""
     if len(obs) <= n:
         return obs
-    key = [o.det_conf * min(60.0, float(np.linalg.norm(o.lmk5[1] - o.lmk5[0]))) for o in obs]
+    key = []
+    for o in obs:
+        iod = min(60.0, float(np.linalg.norm(o.lmk5[1] - o.lmk5[0])))
+        sharp = math.sqrt(max(10.0, min(400.0, laplacian_var(o.aligned))) / 100.0)
+        key.append(o.det_conf * iod * sharp)
     keep = sorted(np.argsort(key)[::-1][:n])
     return [obs[i] for i in keep]
 
