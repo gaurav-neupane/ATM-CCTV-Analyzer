@@ -37,41 +37,64 @@ def _face_brief(f: FaceRow, sim: float | None = None) -> dict[str, Any]:
     }
 
 
+def _build_track_person(s: Session, tr: Track, clip: Clip) -> dict[str, Any]:
+    faces = s.exec(
+        select(FaceRow).where(FaceRow.track_id == tr.id).order_by(FaceRow.searchable.desc(), FaceRow.total.desc())
+    ).all()
+    tmpl = s.exec(select(Template).where(Template.track_id == tr.id)).first()
+    stats = tr.stats_json or {}
+    segments = stats.get("segments") or [{"t_start": round(tr.t_start, 2), "t_end": round(tr.t_end, 2)}]
+    bp = paths.absp(stats.get("body_path"))
+    has_body = bool(bp and bp.exists())
+    return {
+        "track_id": tr.id,
+        "track_no": tr.track_no,
+        "clip_id": clip.id,
+        "clip_name": clip.orig_name,
+        "source": tr.source,
+        "t_start": round(float(tr.t_start), 2),
+        "t_end": round(float(tr.t_end), 2),
+        "segments": segments,
+        "indexed": bool(tr.indexed),
+        "has_embedding": tmpl is not None,
+        "low_quality_query": bool(stats.get("low_quality_query", False)),
+        "body_url": f"/media/track/{tr.id}/body" if has_body else None,
+        "merged_from": stats.get("merged_from") or [],
+        "note": stats.get("note"),
+        "faces": [_face_brief(f) for f in faces],
+    }
+
+
 @router.get("/clips/{clip_id}/detected-people")
 def clip_detected_people(clip_id: str, u: User = Depends(viewer), s: Session = Depends(get_db)) -> dict[str, Any]:
     """Return every deduplicated detected person in a clip with best faces and body fallback."""
     clip = clip_or_404(s, u, clip_id)
     tracks = s.exec(select(Track).where(Track.clip_id == clip.id).order_by(Track.t_start, Track.id)).all()
-    people: list[dict[str, Any]] = []
-    for tr in tracks:
-        faces = s.exec(
-            select(FaceRow).where(FaceRow.track_id == tr.id).order_by(FaceRow.searchable.desc(), FaceRow.total.desc())
-        ).all()
-        tmpl = s.exec(select(Template).where(Template.track_id == tr.id)).first()
-        stats = tr.stats_json or {}
-        segments = stats.get("segments") or [{"t_start": round(tr.t_start, 2), "t_end": round(tr.t_end, 2)}]
-        has_body = bool(stats.get("body_path") and paths.absp(stats["body_path"]) and paths.absp(stats["body_path"]).exists())
-        people.append(
-            {
-                "track_id": tr.id,
-                "track_no": tr.track_no,
-                "source": tr.source,
-                "t_start": round(float(tr.t_start), 2),
-                "t_end": round(float(tr.t_end), 2),
-                "segments": segments,
-                "indexed": bool(tr.indexed),
-                "has_embedding": tmpl is not None,
-                "body_url": f"/media/track/{tr.id}/body" if has_body else None,
-                "merged_from": stats.get("merged_from") or [],
-                "note": stats.get("note"),
-                "faces": [_face_brief(f) for f in faces],
-            }
-        )
     return {
         "clip_id": clip.id,
         "case_id": clip.case_id,
         "orig_name": clip.orig_name,
         "status": clip.status,
+        "people": [_build_track_person(s, tr, clip) for tr in tracks],
+    }
+
+
+@router.get("/cases/{case_id}/detected-people")
+def case_detected_people(case_id: str, u: User = Depends(viewer), s: Session = Depends(get_db)) -> dict[str, Any]:
+    """Return all detected people across every video in a case."""
+    from ..deps import case_or_404
+
+    case = case_or_404(s, u, case_id)
+    clips = s.exec(select(Clip).where(Clip.case_id == case.id).order_by(Clip.created_at)).all()
+    people: list[dict[str, Any]] = []
+    for clip in clips:
+        tracks = s.exec(select(Track).where(Track.clip_id == clip.id).order_by(Track.t_start, Track.id)).all()
+        for tr in tracks:
+            people.append(_build_track_person(s, tr, clip))
+    return {
+        "case_id": case.id,
+        "ref_no": case.ref_no,
+        "title": case.title,
         "people": people,
     }
 

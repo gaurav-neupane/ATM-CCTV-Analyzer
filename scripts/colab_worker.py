@@ -127,11 +127,53 @@ class RemoteWorker:
         r.raise_for_status()
         return r.json()
 
+    def _filter_inside_atm(self, tracks: list, rois: dict, W: int, H: int, cam: str) -> list:
+        """Keep only tracks that are actually inside the ATM booth (ignore passersby outside)."""
+        from atmcctv.core.linking import point_in_polygon
+
+        if not tracks or W <= 0 or H <= 0:
+            return tracks
+        poly = (rois or {}).get("atm_zone")
+        if poly and len(poly) >= 3:
+            min_frac = float(self.cfg.coarse.get("atm_zone_min_frac", 0.30))
+            kept = []
+            for t in tracks:
+                inside = 0
+                for s in t.samples:
+                    if t.source == "face":
+                        cx, cy = (s.bbox[0] + s.bbox[2]) / 2.0, (s.bbox[1] + s.bbox[3]) / 2.0
+                    else:
+                        cx = (s.bbox[0] + s.bbox[2]) / 2.0
+                        cy = s.bbox[1] + 0.65 * (s.bbox[3] - s.bbox[1])
+                    if point_in_polygon(float(cx) / W, float(cy) / H, poly):
+                        inside += 1
+                if inside / max(1, len(t.samples)) >= min_frac:
+                    kept.append(t)
+            if len(kept) < len(tracks):
+                log.info("ATM-zone ROI filter: kept %d/%d tracks inside atm_zone", len(kept), len(tracks))
+            return kept
+
+        # Fallback when no atm_zone polygon is drawn: ignore tiny distant passersby outside the booth.
+        key = "min_person_h_frac_lobby" if cam == "lobby" else "min_person_h_frac_fascia"
+        min_h_frac = float(self.cfg.coarse.get(key, 0.15 if cam == "lobby" else 0.22))
+        kept = []
+        for t in tracks:
+            if t.source == "face":
+                kept.append(t)
+                continue
+            max_h = max(float(s.bbox[3] - s.bbox[1]) for s in t.samples) if t.samples else 0.0
+            if max_h / H >= min_h_frac:
+                kept.append(t)
+        if len(kept) < len(tracks):
+            log.info("ATM foreground size filter (%s>=%.2f): kept %d/%d tracks", key, min_h_frac, len(kept), len(tracks))
+        return kept
+
     def _run_coarse(self, job: dict[str, Any], job_dir: Path) -> Path:
         job_id = int(job["job_id"])
         meta_in = job["meta"]
         video_path = self.download_video(meta_in["video_url"], job_dir / "clip.mp4")
         cam = meta_in.get("camera_type", "fascia")
+        rois = meta_in.get("rois") or {}
         rot = int(meta_in.get("rotation_deg", 0))
 
         self.progress(job_id, 0.05, "running coarse tracking on Colab GPU", force=True)
@@ -145,6 +187,7 @@ class RemoteWorker:
                 focus=None,  # journal-free: always scan full clip
                 capture={},
             )
+            tracks = self._filter_inside_atm(tracks, rois, int(src.width), int(src.height), cam)
 
         tdir = job_dir / "tracks"
         npz_path, js_path = save_tracks(tracks, meta, tdir)
@@ -384,22 +427,26 @@ class RemoteWorker:
                     body_arc = f"body/t{pt.track_id}.jpg"
                     zf.writestr(body_arc, _encode_jpg(bc))
 
+                # Embed strict searchable faces when available; otherwise embed the best detected
+                # face(s) as a low-quality query fallback so "Run Face Match" stays enabled in the UI.
+                embed_targets = picks if picks else show[:1]
+                low_quality_emb = (not picks) and bool(embed_targets)
                 vecs = None
                 tmpl_key = None
                 weights: list[float] = []
-                if picks:
+                if embed_targets:
                     vecs = emb.embed(
                         self.registry,
-                        [sf.obs.aligned for sf in picks],
-                        enhanced=[False] * len(picks),
-                        searchable=[True] * len(picks),
+                        [sf.obs.aligned for sf in embed_targets],
+                        enhanced=[False] * len(embed_targets),
+                        searchable=[True] * len(embed_targets),
                         batch=int(self.cfg.dense.batch),
                     )
-                    tmpl, weights = emb.template(vecs, [sf.q.total for sf in picks])
+                    tmpl, weights = emb.template(vecs, [sf.q.total for sf in embed_targets])
                     tmpl_key = f"t{pt.track_id}_tmpl"
                     emb_arrays[tmpl_key] = tmpl.astype(np.float32)
 
-                pick_idx = {id(sf): k for k, sf in enumerate(picks)}
+                pick_idx = {id(sf): k for k, sf in enumerate(embed_targets)}
                 faces_out: list[dict[str, Any]] = []
                 for j, sf in enumerate(show):
                     prefix = f"faces/t{pt.track_id}_f{j}"
@@ -457,6 +504,7 @@ class RemoteWorker:
                             "frames_with_face": stats.frames_with_face,
                             "faces_scored": len(scored),
                             "searchable": sum(1 for f in scored if f.q.searchable),
+                            "low_quality_query": low_quality_emb,
                             "segments": segs,
                         },
                         "template_key": tmpl_key,

@@ -121,6 +121,7 @@ def claim_job(response: Response) -> dict[str, Any] | None:
                 "case_id": clip.case_id,
                 "orig_name": clip.orig_name,
                 "camera_type": atm.camera_type if atm else "fascia",
+                "rois": (atm.rois_json if atm else {}) or {},
                 "rotation_deg": 0 if clip.normalised else int(probe.get("rotation_deg") or 0),
                 "video_url": f"/internal/worker/clip/{clip.id}/video",
             }

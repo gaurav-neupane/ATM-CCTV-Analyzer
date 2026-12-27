@@ -56,6 +56,9 @@ coarse:
   ghost_filter: true       # ignore person boxes that never move (people printed on wall posters)
   face_track_conf: 0.45
   face_threads: 2          # worker threads for concurrent SCRFD calls
+  min_person_h_frac_fascia: 0.22  # ignore tiny distant passersby outside ATM when no atm_zone ROI is drawn
+  min_person_h_frac_lobby: 0.15
+  atm_zone_min_frac: 0.30         # fraction of track samples that must be inside atm_zone polygon
   two_stage: true          # light presence scan first, tracked pose+face pass only where a person is seen
   presence: motion         # stage-1 finder: motion (detector only on changed frames + heartbeat) | scan (every frame)
   motion:                  # presence: motion (core/presence.py, teammate v5 values)
@@ -114,7 +117,7 @@ dedup:
 quality:
   weights: {fiqa: 0.30, sharpness: 0.15, pose: 0.15, illumination: 0.10, occlusion: 0.15, resolution: 0.15}
   fiqa_bounds: [null, null]        # set by calibrate.py; defaults applied in code when null
-  iod_min_px: 15
+  iod_min_px: 12
   grade_a: 75
   grade_b: 55
 
@@ -130,7 +133,7 @@ select:
 search:
   gallery_frame_step: 1      # check every frame so the sharpest pause frame is not skipped
   faces_per_track: 5
-  min_visible_frac: 0.5
+  min_visible_frac: 0.35
   bands: {strong: null, possible: null, weak: null}   # set by calibrate.py; defaults applied in code when null
 
 recon:                              # multi-view frontal face reconstruction (docs/face_reconstruction.md)
