@@ -37,8 +37,8 @@ def _face_brief(f: FaceRow, sim: float | None = None) -> dict[str, Any]:
     }
 
 
-@router.get("/clips/{clip_id}/people")
-def clip_people(clip_id: str, u: User = Depends(viewer), s: Session = Depends(get_db)) -> dict[str, Any]:
+@router.get("/clips/{clip_id}/detected-people")
+def clip_detected_people(clip_id: str, u: User = Depends(viewer), s: Session = Depends(get_db)) -> dict[str, Any]:
     """Return every deduplicated detected person in a clip with best faces and body fallback."""
     clip = clip_or_404(s, u, clip_id)
     tracks = s.exec(select(Track).where(Track.clip_id == clip.id).order_by(Track.t_start, Track.id)).all()

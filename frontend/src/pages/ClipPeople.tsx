@@ -76,7 +76,8 @@ function bandTone(band: string): "green" | "amber" | "red" | "neutral" {
   return "neutral";
 }
 
-function fmtSegments(segments: { t_start: number; t_end: number }[]): string {
+function fmtSegments(segments?: { t_start: number; t_end: number }[]): string {
+  if (!Array.isArray(segments) || !segments.length) return "-";
   return segments.map((s) => `${fmtTime(s.t_start)}–${fmtTime(s.t_end)}`).join(", ");
 }
 
@@ -88,7 +89,7 @@ export default function ClipPeople() {
 
   const q = useQuery({
     queryKey: ["clip-people", clipId],
-    queryFn: () => get<ClipPeopleOut>(`/clips/${clipId}/people`),
+    queryFn: () => get<ClipPeopleOut>(`/clips/${clipId}/detected-people`),
     refetchInterval: (query) => {
       const st = query.state.data?.status;
       return st && !["indexed", "failed"].includes(st) ? 4000 : false;
@@ -107,6 +108,7 @@ export default function ClipPeople() {
   };
 
   const data = q.data;
+  const people = Array.isArray(data?.people) ? data.people : [];
 
   return (
     <div className="space-y-6">
@@ -118,8 +120,8 @@ export default function ClipPeople() {
               ← Back to Case
             </Link>
             <span>·</span>
-            {data && <StatusChip status={data.status} />}
-            {data && <span>{data.people.length} unique {data.people.length === 1 ? "person" : "people"} detected</span>}
+            {data?.status && <StatusChip status={data.status} />}
+            {data && <span>{people.length} unique {people.length === 1 ? "person" : "people"} detected</span>}
           </div>
         }
         actions={
@@ -132,20 +134,22 @@ export default function ClipPeople() {
       {q.isLoading && <Spinner />}
       {q.error && <ErrorBox error={q.error} />}
 
-      {data && !data.people.length && (
+      {data && !people.length && (
         <Card>
           <Empty>
-            {["uploaded", "ingesting", "tracking", "tracked", "indexing"].includes(data.status)
+            {["uploaded", "ingesting", "tracking", "tracked", "indexing"].includes(data.status || "")
               ? "Processing on Colab GPU... detected people will appear here automatically."
               : "No people detected in this video yet."}
           </Empty>
         </Card>
       )}
 
-      {data && !!data.people.length && (
+      {data && !!people.length && (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {data.people.map((person, idx) => {
-            const topFace = person.faces[0];
+          {people.map((person, idx) => {
+            const faces = Array.isArray(person.faces) ? person.faces : [];
+            const mergedFrom = Array.isArray(person.merged_from) ? person.merged_from : [];
+            const topFace = faces[0];
             const hasFace = !!topFace;
             return (
               <Card key={person.track_id} className="flex flex-col gap-3">
@@ -159,8 +163,8 @@ export default function ClipPeople() {
                   </div>
                   <div className="flex flex-wrap justify-end gap-1">
                     {topFace && <GradeBadge grade={topFace.grade} total={topFace.total} />}
-                    {person.merged_from.length > 0 && (
-                      <Badge tone="accent">Merged {person.merged_from.length + 1}</Badge>
+                    {mergedFrom.length > 0 && (
+                      <Badge tone="accent">Merged {mergedFrom.length + 1}</Badge>
                     )}
                     {!hasFace && <Badge tone="amber">Body only</Badge>}
                   </div>
@@ -192,7 +196,7 @@ export default function ClipPeople() {
                       {hasFace ? (
                         <>
                           <div>
-                            Best face: <b>{person.faces.length}</b> frame{person.faces.length === 1 ? "" : "s"} captured
+                            Best face: <b>{faces.length}</b> frame{faces.length === 1 ? "" : "s"} captured
                           </div>
                           {topFace.searchable ? (
                             <Badge tone="green">Searchable</Badge>
@@ -221,9 +225,9 @@ export default function ClipPeople() {
                 </div>
 
                 {/* Strip of all best face frames captured */}
-                {person.faces.length > 0 && (
+                {faces.length > 0 && (
                   <div className="flex gap-2 overflow-x-auto pt-1">
-                    {person.faces.map((f) => (
+                    {faces.map((f) => (
                       <button
                         key={f.face_id}
                         type="button"
