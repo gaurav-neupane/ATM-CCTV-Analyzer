@@ -27,12 +27,12 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlmodel import select
 
-from .. import audit, paths
-from ..core.index import FaceIndex
-from ..db.models import Atm, Clip, FaceRow, Job, Template, Track, VideoFaceSearch, now
-from ..db.session import read_session, write_session
-from ..queue import enqueue
-from ..settings import get_config
+from ... import audit, paths
+from ...core.index import FaceIndex, band_of, effective_bands
+from ...db.models import Atm, Clip, FaceRow, Job, Template, Track, VideoFaceSearch, now
+from ...db.session import read_session, write_session
+from ...queue import enqueue
+from ...settings import get_config
 
 log = logging.getLogger("atmcctv.worker_bridge")
 router = APIRouter(tags=["worker-bridge"])
@@ -383,6 +383,171 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
     return {"faces": n_faces, "templates": n_tmpls}
 
 
+def _ingest_video_face_search_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, Any]) -> dict[str, Any]:
+    search_id = (job.payload_json or {}).get("search_id")
+    vfs = s.get(VideoFaceSearch, search_id)
+    if not vfs:
+        raise HTTPException(status_code=404, detail=f"VideoFaceSearch {search_id} not found")
+
+    cfg = get_config()
+    fdir = paths.face_search_dir(search_id) / "faces"
+    fdir.mkdir(parents=True, exist_ok=True)
+    embs = np.load(io.BytesIO(zf.read("embeddings.npz"))) if "embeddings.npz" in zf.namelist() else None
+
+    idx = FaceIndex()
+    n_faces_idx = idx.faces.ntotal
+    n_tmpl_idx = idx.templates.ntotal
+    bands, calibrated = effective_bands(dict(cfg.search.bands))
+
+    from ...db.models import Case
+
+    f2t = {f.id: f.track_id for f in s.exec(select(FaceRow).where(FaceRow.embedding.is_not(None))).all()}
+    cases_by_id = {c.id: c for c in s.exec(select(Case)).all()}
+    clips_by_id = {c.id: c for c in s.exec(select(Clip)).all()}
+    tracks_by_id = {t.id: t for t in s.exec(select(Track)).all()}
+
+    MIN_STORE_SCORE = 0.15
+    MAX_MATCHES_PER_TRACK = 40
+    track_entries: list[dict[str, Any]] = []
+
+    for te in manifest.get("tracks", []):
+        best_faces: list[dict[str, Any]] = []
+        for fe in te.get("best_faces", []):
+            key = fe["key"]
+            for kind in ("crop", "aligned"):
+                arc = fe.get(f"{kind}_file")
+                if not arc:
+                    continue
+                safe = _safe_rel(arc)
+                if safe in zf.namelist():
+                    (fdir / f"{key}_{kind}.png").write_bytes(zf.read(safe))
+            best_faces.append(
+                {
+                    "key": key,
+                    "pts": round(float(fe.get("pts", 0.0)), 3),
+                    "total": round(float(fe.get("total", 0.0)), 2),
+                    "grade": fe.get("grade", "C"),
+                    "searchable": bool(fe.get("searchable", False)),
+                    "flags": list(fe.get("flags", [])),
+                    "crop_url": f"/media/face-search/{search_id}/{key}/crop",
+                    "aligned_url": f"/media/face-search/{search_id}/{key}/aligned",
+                }
+            )
+
+        t_key = te.get("template_key")
+        q_tmpl = embs[t_key].astype(np.float32) if (embs is not None and t_key and t_key in embs) else None
+        matches: list[dict[str, Any]] = []
+
+        if q_tmpl is not None and (n_faces_idx > 0 or n_tmpl_idx > 0):
+            face_sims: dict[int, float] = {}
+            raw = idx.search(q_tmpl, f2t, k_faces=max(2000, n_faces_idx), face_sims_out=face_sims)
+            ranked = [
+                (tid, r)
+                for tid, r in sorted(raw.items(), key=lambda kv: -kv[1]["score"])
+                if float(r["score"]) >= MIN_STORE_SCORE and tid in tracks_by_id
+            ]
+            all_top_fids = {
+                int(fid) for _tid, r in ranked[: MAX_MATCHES_PER_TRACK * 2] for fid in r.get("top_face_ids", [])
+            }
+            faces_by_id = (
+                {f.id: f for f in s.exec(select(FaceRow).where(FaceRow.id.in_(list(all_top_fids)))).all()}
+                if all_top_fids
+                else {}
+            )
+            for tid, r in ranked:
+                tr = tracks_by_id.get(tid)
+                clip = clips_by_id.get(tr.clip_id) if tr else None
+                if not tr or not clip:
+                    continue
+                case = cases_by_id.get(clip.case_id)
+                top_rows = [faces_by_id[fid] for fid in r.get("top_face_ids", []) if fid in faces_by_id]
+                if not top_rows:
+                    top_rows = s.exec(
+                        select(FaceRow)
+                        .where(FaceRow.track_id == tid, FaceRow.embedding.is_not(None))
+                        .order_by(FaceRow.total.desc())
+                        .limit(4)
+                    ).all()
+                face_items = []
+                for f in top_rows[:4]:
+                    sim = face_sims.get(f.id)
+                    if sim is None and f.embedding is not None:
+                        sim = float(np.dot(q_tmpl, np.frombuffer(f.embedding, np.float32)))
+                    face_items.append(
+                        {
+                            "face_id": f.id,
+                            "score": round(float(sim), 4) if sim is not None else None,
+                            "pts": round(float(f.pts), 3),
+                            "wall_time": f.wall_time,
+                            "total": round(float(f.total), 2),
+                            "grade": f.grade,
+                            "flags": list(f.flags_json or []),
+                            "crop_url": f"/media/face/{f.id}/crop",
+                            "aligned_url": f"/media/face/{f.id}/aligned",
+                            "frame_url": f"/media/face/{f.id}/frame" if f.frame_path else None,
+                        }
+                    )
+                face_items.sort(key=lambda x: -(x["score"] if x["score"] is not None else -1.0))
+                score = float(r["score"])
+                matches.append(
+                    {
+                        "track_id": tr.id,
+                        "track_no": tr.track_no,
+                        "clip_id": clip.id,
+                        "clip_name": clip.orig_name,
+                        "case_id": clip.case_id,
+                        "case_ref": case.ref_no if case else "",
+                        "case_title": case.title if case else "",
+                        "score": round(score, 4),
+                        "band": band_of(score, bands) or "low",
+                        "template_sim": round(float(r["template_sim"]), 4)
+                        if r.get("template_sim") is not None
+                        else None,
+                        "top3_mean": round(float(r["top3_mean"]), 4) if r.get("top3_mean") is not None else None,
+                        "faces": face_items,
+                    }
+                )
+                if len(matches) >= MAX_MATCHES_PER_TRACK:
+                    break
+
+        track_entries.append(
+            {
+                "track_no": int(te["track_no"]),
+                "source": te.get("source", "person"),
+                "t_start": round(float(te.get("t_start", 0.0)), 2),
+                "t_end": round(float(te.get("t_end", 0.0)), 2),
+                "faces_scored": int(te.get("faces_scored", 0)),
+                "searchable_count": int(te.get("searchable_count", 0)),
+                "skipped_reason": te.get("skipped_reason"),
+                "best_faces": best_faces,
+                "matches": matches,
+            }
+        )
+
+    total_matches = sum(len(e["matches"]) for e in track_entries)
+    vfs.status = "done"
+    vfs.error = None
+    vfs.finished_at = now()
+    vfs.result_json = {
+        "bands": bands,
+        "calibrated": calibrated,
+        "index_faces": n_faces_idx,
+        "index_templates": n_tmpl_idx,
+        "tracks": track_entries,
+    }
+    s.add(vfs)
+    audit.append(
+        s,
+        "video_face_search_completed_remote",
+        user_id=job.created_by,
+        role="system/colab",
+        object_type="video_face_search",
+        object_id=search_id,
+        details={"tracks": len(track_entries), "total_matches": total_matches},
+    )
+    return {"search_id": search_id, "tracks": len(track_entries), "matches": total_matches}
+
+
 @router.post("/jobs/{job_id}/complete", dependencies=[Depends(_verify_worker)])
 async def complete_job(job_id: int, bundle: UploadFile = File(...)) -> dict[str, Any]:
     """Ingest a ZIP result bundle from Colab into local data/, SQLite, and Milvus Lite."""
@@ -405,6 +570,8 @@ async def complete_job(job_id: int, bundle: UploadFile = File(...)) -> dict[str,
                 result = _ingest_coarse_bundle(s, job, zf, manifest)
             elif job.type == "index":
                 result = _ingest_index_bundle(s, job, zf, manifest)
+            elif job.type == "video_face_search":
+                result = _ingest_video_face_search_bundle(s, job, zf, manifest)
             else:
                 raise HTTPException(status_code=400, detail=f"Unsupported bundle job type: {job.type}")
             job.status = "done"

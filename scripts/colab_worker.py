@@ -316,6 +316,136 @@ class RemoteWorker:
         shutil.rmtree(cache_dir, ignore_errors=True)
         return zip_path
 
+    def _run_video_face_search(self, job: dict[str, Any], job_dir: Path) -> Path:
+        from atmcctv.core.video_face_search import _fallback_face_tracks
+
+        job_id = int(job["job_id"])
+        meta_in = job["meta"]
+        video_path = self.download_video(meta_in["video_url"], job_dir / "search.mp4")
+
+        self.progress(job_id, 0.10, "detecting people and faces on Colab GPU", force=True)
+        emb_arrays: dict[str, np.ndarray] = {}
+        track_entries: list[dict[str, Any]] = []
+        zip_path = job_dir / f"vfs_{job_id}.zip"
+
+        with FrameSource(video_path, 0) as src, zipfile.ZipFile(
+            zip_path, "w", compression=zipfile.ZIP_DEFLATED
+        ) as zf:
+            tracks, _meta = coarse_pass(
+                src,
+                self.registry,
+                self.cfg,
+                "fascia",
+                progress=lambda f, m: self.progress(job_id, 0.10 + 0.35 * f, m),
+                focus=None,
+                capture=None,
+            )
+            if not tracks:
+                self.progress(job_id, 0.42, "running direct face scan on Colab GPU", force=True)
+                tracks = _fallback_face_tracks(src, self.registry, self.cfg)
+
+            min_h = 12.0 * float(self.cfg.quality.iod_min_px)
+            big = [t for t in tracks if t.source == "face" or max(s.bbox[3] - s.bbox[1] for s in t.samples) >= min_h]
+            small = [t for t in tracks if t not in big]
+
+            for pt in small:
+                track_entries.append(
+                    {
+                        "track_no": pt.track_id,
+                        "source": pt.source,
+                        "t_start": float(pt.t_start),
+                        "t_end": float(pt.t_end),
+                        "faces_scored": 0,
+                        "searchable_count": 0,
+                        "skipped_reason": f"person box shorter than {min_h:.0f} px (face too small)",
+                        "template_key": None,
+                        "best_faces": [],
+                    }
+                )
+
+            dense_res = (
+                dense_pass(
+                    src,
+                    big,
+                    self.registry,
+                    self.cfg,
+                    step=int(self.cfg.search.gallery_frame_step),
+                    progress=lambda f, m: self.progress(job_id, 0.45 + 0.35 * f, f"extracting faces: {m}"),
+                )
+                if big
+                else {}
+            )
+
+            for i, pt in enumerate(big):
+                self.progress(job_id, 0.80 + 0.14 * i / max(1, len(big)), f"scoring person {i + 1}/{len(big)}")
+                obs, _stats = dense_res.get(pt.track_id, ([], None))
+                obs = prefilter(obs, max(60, 12 * int(self.cfg.search.faces_per_track)))
+                scored = score_faces(obs, self.registry, self.cfg) if obs else []
+                picks = select_best(
+                    scored,
+                    int(self.cfg.select.top_k),
+                    float(self.cfg.select.min_gap_s),
+                    only_searchable=True,
+                )
+                show = picks or select_best(scored, 3, float(self.cfg.select.min_gap_s), only_searchable=False)
+
+                best_faces: list[dict[str, Any]] = []
+                for j, sf in enumerate(show):
+                    key = f"t{pt.track_id}_f{j}"
+                    crop_arc = f"faces/{key}_crop.png"
+                    aligned_arc = f"faces/{key}_aligned.png"
+                    zf.writestr(crop_arc, _encode_png(sf.obs.raw_crop))
+                    zf.writestr(aligned_arc, _encode_png(sf.obs.aligned))
+                    best_faces.append(
+                        {
+                            "key": key,
+                            "pts": float(sf.obs.pts),
+                            "total": float(sf.q.total),
+                            "grade": sf.q.grade,
+                            "searchable": bool(sf.q.searchable),
+                            "flags": list(sf.q.flags),
+                            "crop_file": crop_arc,
+                            "aligned_file": aligned_arc,
+                        }
+                    )
+
+                tmpl_key = None
+                skipped_reason = None
+                if picks:
+                    vecs = emb.embed(
+                        self.registry,
+                        [sf.obs.aligned for sf in picks],
+                        enhanced=[False] * len(picks),
+                        searchable=[True] * len(picks),
+                        batch=int(self.cfg.dense.batch),
+                    )
+                    q_tmpl, _ = emb.template(vecs, [sf.q.total for sf in picks])
+                    tmpl_key = f"t{pt.track_id}_tmpl"
+                    emb_arrays[tmpl_key] = q_tmpl.astype(np.float32)
+                else:
+                    skipped_reason = "no face detected" if not scored else "no searchable face (grade C or covered)"
+
+                track_entries.append(
+                    {
+                        "track_no": pt.track_id,
+                        "source": pt.source,
+                        "t_start": float(pt.t_start),
+                        "t_end": float(pt.t_end),
+                        "faces_scored": len(scored),
+                        "searchable_count": sum(1 for f in scored if f.q.searchable),
+                        "skipped_reason": skipped_reason,
+                        "template_key": tmpl_key,
+                        "best_faces": best_faces,
+                    }
+                )
+
+            ebuf = io.BytesIO()
+            np.savez(ebuf, **emb_arrays)
+            zf.writestr("embeddings.npz", ebuf.getvalue())
+            zf.writestr("manifest.json", json.dumps({"tracks": track_entries}))
+
+        return zip_path
+
     def run_forever(self, poll_s: float = 3.0) -> None:
         self.check_connection()
         log.info("Polling %s for jobs (Ctrl+C to stop)...", self.api_url)
@@ -340,6 +470,8 @@ class RemoteWorker:
                     zpath = self._run_coarse(job, job_dir)
                 elif jtype == "index":
                     zpath = self._run_index(job, job_dir)
+                elif jtype == "video_face_search":
+                    zpath = self._run_video_face_search(job, job_dir)
                 else:
                     raise NotImplementedError(f"Remote job type '{jtype}' not yet implemented in colab_worker.py")
                 self.progress(job_id, 0.96, "uploading result bundle to PC", force=True)
