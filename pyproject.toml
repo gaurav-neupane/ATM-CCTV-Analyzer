@@ -6,18 +6,13 @@ build-backend = "setuptools.build_meta"
 name = "atmcctv"
 version = "0.1.0"
 description = "PS04: ATM CCTV suspect face extraction (local, offline, human-in-the-loop)"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
-  "torch",
-  "torchvision",
-  "ultralytics",
-  "uniface[gpu]",
   "av",
   "opencv-python",
   "numpy",
   "pymilvus[milvus-lite]==3.0.3",
   "milvus-lite==3.2.2",   # named explicitly: the pymilvus extra is skipped on Windows
-  "transformers>=4.49",   # SigLIP 2 appearance embeddings
   "fastapi",
   "uvicorn[standard]",
   "sqlmodel",
@@ -29,12 +24,20 @@ dependencies = [
   "reportlab",
   "pillow",
   "httpx",
+  "requests",
+]
+
+[project.optional-dependencies]
+gpu = [
+  "torch",
+  "torchvision",
+  "ultralytics",
+  "uniface[gpu]",
+  "transformers>=4.49",   # SigLIP 2 appearance embeddings
   "rapidocr",
   "scikit-image",
   "lap>=0.5.12",
 ]
-
-[project.optional-dependencies]
 dev = ["pytest", "ruff"]
 
 [project.scripts]
@@ -49,7 +52,7 @@ pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py312"
+target-version = "py311"
 extend-exclude = ["frontend"]
 
 [tool.ruff.lint]
