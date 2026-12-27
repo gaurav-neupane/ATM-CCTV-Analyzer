@@ -19,7 +19,7 @@ from sqlmodel import select
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import __version__, audit
-from ..db.models import User
+from ..db.models import Job, User, VideoFaceSearch, now
 from ..db.session import init_db, write_session
 from ..settings import ROOT, get_config, secret_key
 from .atm_files import sync_atm_files
@@ -55,15 +55,45 @@ def _bootstrap_admin() -> None:
         )
 
 
+def _close_open_jobs(reason: str) -> int:
+    """Cancel any queued/running jobs when the app starts after a crash or shuts down."""
+    n = 0
+    with write_session() as s:
+        open_jobs = s.exec(select(Job).where(Job.status.in_(["queued", "running", "cancel_requested"]))).all()
+        for j in open_jobs:
+            j.status = "cancelled"
+            j.message = reason
+            j.finished_at = now()
+            payload = dict(j.payload_json or {})
+            if j.type == "video_face_search" and payload.get("search_id"):
+                vfs = s.get(VideoFaceSearch, payload["search_id"])
+                if vfs and vfs.status in ("queued", "running"):
+                    vfs.status = "failed"
+                    vfs.error = reason
+                    vfs.finished_at = now()
+                    s.add(vfs)
+            s.add(j)
+            n += 1
+    return n
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     secret_key()  # fail fast when ATMCCTV_SECRET is missing
     init_db()
     _bootstrap_admin()
+    n_start = _close_open_jobs("cancelled on server restart")
+    if n_start:
+        log.info("cleared %d stale queued/running job(s) on startup", n_start)
     r = sync_atm_files()
     if r["errors"]:
         log.warning("ATM file errors: %s", r["errors"])
-    yield
+    try:
+        yield
+    finally:
+        n_stop = _close_open_jobs("cancelled when application closed")
+        if n_stop:
+            log.info("cancelled %d open job(s) on shutdown", n_stop)
 
 
 def create_app() -> FastAPI:
