@@ -316,9 +316,50 @@ class RemoteWorker:
         shutil.rmtree(cache_dir, ignore_errors=True)
         return zip_path
 
-    def _run_video_face_search(self, job: dict[str, Any], job_dir: Path) -> Path:
-        from atmcctv.core.video_face_search import _fallback_face_tracks
+    def _fallback_face_tracks(self, src: FrameSource) -> list:
+        """Direct SCRFD + BYTETracker scan when full-body coarse tracking finds no tracks (no DB deps)."""
+        from uniface import BYTETracker
 
+        from atmcctv.core.detview import detview
+        from atmcctv.core.persons import FACE_TRACK_OFFSET, iod_from_lmk, iou
+        from atmcctv.core.types import PersonTrack, TrackSample
+
+        fps = float(self.cfg.coarse.sample_fps)
+        fdet = self.registry.face_det()
+        tracker = BYTETracker(
+            track_thresh=float(self.cfg.coarse.face_track_conf),
+            track_buffer=max(1, round(float(self.cfg.coarse.lost_s) * fps)),
+            match_thresh=0.8,
+        )
+        by_id: dict[int, PersonTrack] = {}
+        for pts, _idx, frame in src.iter_sampled(fps):
+            view, _ = detview(frame, self.cfg)
+            fs = fdet.detect(view)
+            fb = np.array([[*f.bbox[:4], f.confidence] for f in fs], np.float32).reshape(-1, 5)
+            fl = np.array([f.landmarks for f in fs], np.float32).reshape(-1, 5, 2)
+            fo = tracker.update(fb.astype(np.float64)) if len(fb) else tracker.update(np.empty((0, 5)))
+            for frow in fo:
+                box, ftid = frow[:4], int(frow[4])
+                j = int(np.argmax([iou(box, d[:4]) for d in fb])) if len(fb) else -1
+                if j < 0 or iou(box, fb[j, :4]) < 0.3:
+                    continue
+                d = fb[j]
+                tid = FACE_TRACK_OFFSET + ftid
+                ft = by_id.setdefault(tid, PersonTrack(tid, "face"))
+                ft.samples.append(
+                    TrackSample(
+                        pts,
+                        d[:4].copy(),
+                        np.zeros((17, 3), np.float32),
+                        float(d[4]),
+                        bool(d[1] <= 2),
+                        face_bbox=d[:4].copy(),
+                        face_iod=iod_from_lmk(fl[j]),
+                    )
+                )
+        return [t for t in by_id.values() if t.samples]
+
+    def _run_video_face_search(self, job: dict[str, Any], job_dir: Path) -> Path:
         job_id = int(job["job_id"])
         meta_in = job["meta"]
         video_path = self.download_video(meta_in["video_url"], job_dir / "search.mp4")
@@ -342,7 +383,7 @@ class RemoteWorker:
             )
             if not tracks:
                 self.progress(job_id, 0.42, "running direct face scan on Colab GPU", force=True)
-                tracks = _fallback_face_tracks(src, self.registry, self.cfg)
+                tracks = self._fallback_face_tracks(src)
 
             min_h = 12.0 * float(self.cfg.quality.iod_min_px)
             big = [t for t in tracks if t.source == "face" or max(s.bbox[3] - s.bbox[1] for s in t.samples) >= min_h]
