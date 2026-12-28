@@ -504,9 +504,18 @@ class RemoteWorker:
                 # Larger time-stratified pool so sharp frontal moments are never starved.
                 obs = prefilter(obs, max(180, 30 * max_show))
                 scored = score_faces(obs, self.registry, self.cfg) if obs else []
-                picks = select_best(scored, max_show, float(self.cfg.select.min_gap_s), only_searchable=True)
-                # For human viewing: show searchable best faces topped up with best non-searchable faces.
-                all_best = select_best(scored, max_show, float(self.cfg.select.min_gap_s), only_searchable=False)
+                # False-positive guard: drop microscopic/edge artifacts (e.g. 14x15 px slivers hitting 3+ caps)
+                # so they never appear as fake faces or pollute query embeddings.
+                min_disp_score = float(self.cfg.dense.get("min_display_score", 25.0))
+                max_disp_caps = int(self.cfg.dense.get("max_display_caps", 2))
+                valid_scored = [
+                    sf
+                    for sf in scored
+                    if float(sf.q.total) >= min_disp_score and len(sf.q.caps) <= max_disp_caps
+                ]
+                picks = select_best(valid_scored, max_show, float(self.cfg.select.min_gap_s), only_searchable=True)
+                # For human viewing: show searchable best faces topped up with best non-searchable valid faces.
+                all_best = select_best(valid_scored, max_show, float(self.cfg.select.min_gap_s), only_searchable=False)
                 seen_pts = {round(sf.obs.pts, 3) for sf in picks}
                 show = list(picks)
                 for sf in all_best:
@@ -598,6 +607,11 @@ class RemoteWorker:
                     )
 
                 segs = [{"t_start": round(float(pt.t_start), 2), "t_end": round(float(pt.t_end), 2)}]
+                ref_bbox = (
+                    [round(float(v), 4) for v in np.median(np.stack([s.bbox for s in pt.samples]), axis=0)]
+                    if pt.samples
+                    else None
+                )
                 track_entries.append(
                     {
                         "track_no": pt.track_id,
@@ -606,6 +620,7 @@ class RemoteWorker:
                         "head_file": head_arc,
                         "outside_zone": False,
                         "inside_atm_score": zf_info.get("inside_atm_score", 1.0),
+                        "ref_bbox": ref_bbox,
                         "segments": segs,
                         "stats": {
                             "frames": stats.frames,
@@ -631,7 +646,7 @@ class RemoteWorker:
                 body_descs,
                 face_sim_auto=float(dcfg.get("face_sim", 0.45)),
                 face_sim_min=float(dcfg.get("face_sim_min", 0.25)),
-                body_sim_auto=float(dcfg.get("body_sim", 0.82)),
+                body_sim_auto=float(dcfg.get("body_sim", 0.75)),
                 possible_dup_sim=float(dcfg.get("possible_dup_sim", 0.32)),
                 max_overlap_s=float(dcfg.get("max_overlap_s", 1.0)),
                 max_faces=max_show,

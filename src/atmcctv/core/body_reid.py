@@ -78,6 +78,31 @@ def _max_face_sim(vecs_a: list[np.ndarray], vecs_b: list[np.ndarray]) -> float |
     return float((mat_a @ mat_b.T).max())
 
 
+def _min_gap_s(segs_a: list[dict[str, float]], segs_b: list[dict[str, float]]) -> float:
+    best = 1e9
+    for sa in segs_a:
+        a0, a1 = float(sa["t_start"]), float(sa["t_end"])
+        for sb in segs_b:
+            b0, b1 = float(sb["t_start"]), float(sb["t_end"])
+            if b0 >= a1:
+                best = min(best, b0 - a1)
+            elif a0 >= b1:
+                best = min(best, a0 - b1)
+            else:
+                return 0.0
+    return best
+
+
+def _box_iou(a: list[float] | None, b: list[float] | None) -> float:
+    if not a or not b or len(a) != 4 or len(b) != 4:
+        return 0.0
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return float(inter / ua) if ua > 0 else 0.0
+
+
 def dedup_tracks(
     entries: list[dict[str, Any]],
     emb_arrays: dict[str, np.ndarray],
@@ -85,7 +110,7 @@ def dedup_tracks(
     *,
     face_sim_auto: float = 0.45,
     face_sim_min: float = 0.25,
-    body_sim_auto: float = 0.82,
+    body_sim_auto: float = 0.75,
     possible_dup_sim: float = 0.32,
     max_overlap_s: float = 1.0,
     max_faces: int = 5,
@@ -98,6 +123,8 @@ def dedup_tracks(
       - Auto-merge if pairwise max AdaFace similarity >= `face_sim_auto`.
       - Auto-merge if clothing/body similarity >= `body_sim_auto` AND
         (no face embedding on at least one side OR face_sim >= `face_sim_min`).
+      - Short-gap same-spot merge: if gap <= 10 s, reference bbox IoU >= 0.45,
+        and body_sim >= 0.65 (and face_sim is None or >= 0.20).
       - Borderline face matches (`possible_dup_sim <= face_sim < face_sim_auto`)
         are kept separate and flagged in `possible_duplicates`.
       - Outside-zone tracks are passed through untouched (never merged into inside tracks).
@@ -146,13 +173,21 @@ def dedup_tracks(
 
             f_sim = _max_face_sim(face_vecs[i], face_vecs[j])
             b_sim = body_similarity(bi, body_descs.get(tj))
+            gap_s = _min_gap_s(segs_i, segs_j)
+            spot_iou = _box_iou(ei.get("ref_bbox"), ej.get("ref_bbox"))
 
             strong_face = (f_sim is not None) and (f_sim >= face_sim_auto)
             strong_body = (b_sim is not None) and (b_sim >= body_sim_auto) and (
                 f_sim is None or f_sim >= face_sim_min
             )
-            if strong_face or strong_body:
-                rank = (f_sim if f_sim is not None else 0.0) + 0.5 * (b_sim if b_sim is not None else 0.0)
+            same_spot = (
+                gap_s <= 10.0
+                and spot_iou >= 0.45
+                and (b_sim is not None and b_sim >= 0.65)
+                and (f_sim is None or f_sim >= 0.20)
+            )
+            if strong_face or strong_body or same_spot:
+                rank = (f_sim if f_sim is not None else 0.0) + 0.5 * (b_sim if b_sim is not None else 0.0) + 0.3 * spot_iou
                 pairs.append((rank, i, j, f_sim, b_sim, strong_face))
             elif f_sim is not None and f_sim >= possible_dup_sim:
                 possible_dups[i].append({"track_no": tj, "face_sim": round(f_sim, 3)})

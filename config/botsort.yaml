@@ -10,5 +10,5 @@ fuse_score: True
 gmc_method: none   # fixed CCTV camera: no global motion compensation needed
 proximity_thresh: 0.5
 appearance_thresh: 0.8
-with_reid: False
+with_reid: True
 model: auto
