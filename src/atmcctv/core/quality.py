@@ -319,10 +319,22 @@ def score_faces(
     return out
 
 
+def _landmark_frontal_proxy(lmk5: np.ndarray) -> float:
+    """Cheap frontalness proxy in [0.55, 1.0] from 5-point eye/nose symmetry."""
+    le, re, nose = lmk5[0], lmk5[1], lmk5[2]
+    iod = float(np.linalg.norm(re - le))
+    if iod < 1e-3:
+        return 0.55
+    eye_mid_x = 0.5 * (float(le[0]) + float(re[0]))
+    sym = abs(float(nose[0]) - eye_mid_x) / iod
+    return float(max(0.55, min(1.0, 1.0 - 0.9 * sym)))
+
+
 def prefilter(obs: list[FaceObs], n: int, n_bins: int = 8) -> list[FaceObs]:
     """Select the n most promising observations using time-stratified buckets.
 
-    Each observation is ranked by `confidence * min(60, IOD) * sqrt(clamp(lap_var, 10, 400)/100)`.
+    Each observation is ranked by
+    `confidence * min(60, IOD) * sqrt(clamp(lap_var, 10, 400)/100) * frontal_proxy`.
     Splitting the track across time bins guarantees that a cluster of close-up side views cannot
     starve a slightly smaller, sharper frontal frame from another moment in the clip.
     """
@@ -332,7 +344,8 @@ def prefilter(obs: list[FaceObs], n: int, n_bins: int = 8) -> list[FaceObs]:
     for o in obs:
         iod = min(60.0, float(np.linalg.norm(o.lmk5[1] - o.lmk5[0])))
         sharp = math.sqrt(max(10.0, min(400.0, laplacian_var(o.aligned))) / 100.0)
-        scores.append(o.det_conf * iod * sharp)
+        frontal = _landmark_frontal_proxy(o.lmk5)
+        scores.append(o.det_conf * iod * sharp * frontal)
 
     t_vals = [float(o.pts) for o in obs]
     t_min, t_max = min(t_vals), max(t_vals)

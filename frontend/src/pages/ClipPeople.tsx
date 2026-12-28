@@ -4,13 +4,14 @@ import { Link, useParams } from "react-router-dom";
 import { get } from "../api/client";
 import { AuthImg, FlagChips, fmtTime, GradeBadge, StatusChip } from "../components/face";
 import { type DetectedPerson, FaceMatchDrawer, fmtSegments, type PersonFace } from "../components/FaceMatchDrawer";
-import { Badge, Button, buttonClass, Card, Drawer, Empty, ErrorBox, link, PageHeader, Spinner } from "../components/ui";
+import { Badge, Button, Card, Drawer, Empty, ErrorBox, link, PageHeader, Spinner } from "../components/ui";
 
 interface ClipPeopleOut {
   clip_id: string;
   case_id: string;
   orig_name: string;
   status: string;
+  outside_filtered_count?: number;
   people: DetectedPerson[];
 }
 
@@ -18,10 +19,11 @@ export default function ClipPeople() {
   const { caseId = "", clipId = "" } = useParams();
   const [matchPerson, setMatchPerson] = useState<DetectedPerson | null>(null);
   const [previewFace, setPreviewFace] = useState<{ person: DetectedPerson; face: PersonFace } | null>(null);
+  const [includeOutside, setIncludeOutside] = useState(false);
 
   const q = useQuery({
-    queryKey: ["clip-people", clipId],
-    queryFn: () => get<ClipPeopleOut>(`/clips/${clipId}/detected-people`),
+    queryKey: ["clip-people", clipId, includeOutside],
+    queryFn: () => get<ClipPeopleOut>(`/clips/${clipId}/detected-people?include_outside=${includeOutside}`),
     refetchInterval: (query) => {
       const st = query.state.data?.status;
       return st && !["indexed", "failed"].includes(st) ? 4000 : false;
@@ -30,6 +32,7 @@ export default function ClipPeople() {
 
   const data = q.data;
   const people = Array.isArray(data?.people) ? data.people : [];
+  const outsideCount = Number(data?.outside_filtered_count || 0);
 
   return (
     <div className="space-y-6">
@@ -50,9 +53,11 @@ export default function ClipPeople() {
           </div>
         }
         actions={
-          <Link to={`/clips/${clipId}/setup`} className={buttonClass("outline", "sm")}>
-            Clip Setup / Legacy
-          </Link>
+          outsideCount > 0 ? (
+            <Button size="sm" variant="outline" onClick={() => setIncludeOutside((v) => !v)}>
+              {includeOutside ? `Hide outside ATM (${outsideCount})` : `Show outside ATM (${outsideCount})`}
+            </Button>
+          ) : undefined
         }
       />
 
@@ -88,9 +93,13 @@ export default function ClipPeople() {
                     <div className="text-xs text-muted">{fmtSegments(person.segments)}</div>
                   </div>
                   <div className="flex flex-wrap justify-end gap-1">
+                    {person.outside_zone && <Badge tone="red">Outside ATM</Badge>}
                     {topFace && <GradeBadge grade={topFace.grade} total={topFace.total} />}
                     {mergedFrom.length > 0 && <Badge tone="accent">Merged {mergedFrom.length + 1}</Badge>}
-                    {!hasFace && <Badge tone="amber">Body only</Badge>}
+                    {!hasFace && !person.outside_zone && <Badge tone="amber">Fallback crop</Badge>}
+                    {!!person.possible_duplicates?.length && (
+                      <Badge tone="amber">Possible dup: #{person.possible_duplicates[0].track_no}</Badge>
+                    )}
                   </div>
                 </div>
 
@@ -101,6 +110,12 @@ export default function ClipPeople() {
                         path={topFace.crop_url}
                         className="h-full w-full cursor-pointer object-cover"
                         alt={`Person ${idx + 1} best face`}
+                      />
+                    ) : person.head_url ? (
+                      <AuthImg
+                        path={person.head_url}
+                        className="h-full w-full object-cover"
+                        alt={`Person ${idx + 1} head crop`}
                       />
                     ) : person.body_url ? (
                       <AuthImg

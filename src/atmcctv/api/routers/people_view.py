@@ -46,6 +46,8 @@ def _build_track_person(s: Session, tr: Track, clip: Clip) -> dict[str, Any]:
     segments = stats.get("segments") or [{"t_start": round(tr.t_start, 2), "t_end": round(tr.t_end, 2)}]
     bp = paths.absp(stats.get("body_path"))
     has_body = bool(bp and bp.exists())
+    hp = paths.absp(stats.get("head_path"))
+    has_head = bool(hp and hp.exists())
     return {
         "track_id": tr.id,
         "track_no": tr.track_no,
@@ -58,7 +60,12 @@ def _build_track_person(s: Session, tr: Track, clip: Clip) -> dict[str, Any]:
         "indexed": bool(tr.indexed),
         "has_embedding": tmpl is not None,
         "low_quality_query": bool(stats.get("low_quality_query", False)),
+        "outside_zone": bool(stats.get("outside_zone", False)),
+        "outside_reason": stats.get("outside_reason") or "",
+        "inside_atm_score": stats.get("inside_atm_score"),
+        "possible_duplicates": stats.get("possible_duplicates") or [],
         "body_url": f"/media/track/{tr.id}/body" if has_body else None,
+        "head_url": f"/media/track/{tr.id}/head" if has_head else None,
         "merged_from": stats.get("merged_from") or [],
         "note": stats.get("note"),
         "faces": [_face_brief(f) for f in faces],
@@ -66,21 +73,36 @@ def _build_track_person(s: Session, tr: Track, clip: Clip) -> dict[str, Any]:
 
 
 @router.get("/clips/{clip_id}/detected-people")
-def clip_detected_people(clip_id: str, u: User = Depends(viewer), s: Session = Depends(get_db)) -> dict[str, Any]:
+def clip_detected_people(
+    clip_id: str,
+    include_outside: bool = False,
+    u: User = Depends(viewer),
+    s: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Return every deduplicated detected person in a clip with best faces and body fallback."""
     clip = clip_or_404(s, u, clip_id)
     tracks = s.exec(select(Track).where(Track.clip_id == clip.id).order_by(Track.t_start, Track.id)).all()
+    people = [_build_track_person(s, tr, clip) for tr in tracks]
+    n_outside = sum(1 for p in people if p["outside_zone"])
+    if not include_outside:
+        people = [p for p in people if not p["outside_zone"]]
     return {
         "clip_id": clip.id,
         "case_id": clip.case_id,
         "orig_name": clip.orig_name,
         "status": clip.status,
-        "people": [_build_track_person(s, tr, clip) for tr in tracks],
+        "outside_filtered_count": n_outside,
+        "people": people,
     }
 
 
 @router.get("/cases/{case_id}/detected-people")
-def case_detected_people(case_id: str, u: User = Depends(viewer), s: Session = Depends(get_db)) -> dict[str, Any]:
+def case_detected_people(
+    case_id: str,
+    include_outside: bool = False,
+    u: User = Depends(viewer),
+    s: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Return all detected people across every video in a case."""
     from ..deps import case_or_404
 
@@ -91,10 +113,14 @@ def case_detected_people(case_id: str, u: User = Depends(viewer), s: Session = D
         tracks = s.exec(select(Track).where(Track.clip_id == clip.id).order_by(Track.t_start, Track.id)).all()
         for tr in tracks:
             people.append(_build_track_person(s, tr, clip))
+    n_outside = sum(1 for p in people if p["outside_zone"])
+    if not include_outside:
+        people = [p for p in people if not p["outside_zone"]]
     return {
         "case_id": case.id,
         "ref_no": case.ref_no,
         "title": case.title,
+        "outside_filtered_count": n_outside,
         "people": people,
     }
 
@@ -109,6 +135,19 @@ def track_body_image(track_id: int, u: User = Depends(viewer), s: Session = Depe
     p = paths.absp(bpath)
     if not p or not p.exists():
         raise HTTPException(status_code=404, detail="Body crop not available")
+    return FileResponse(str(p), media_type="image/jpeg")
+
+
+@router.get("/media/track/{track_id}/head")
+def track_head_image(track_id: int, u: User = Depends(viewer), s: Session = Depends(get_db)):
+    tr = s.get(Track, track_id)
+    if not tr:
+        raise HTTPException(status_code=404, detail="Track not found")
+    clip_or_404(s, u, tr.clip_id)
+    hpath = (tr.stats_json or {}).get("head_path")
+    p = paths.absp(hpath)
+    if not p or not p.exists():
+        raise HTTPException(status_code=404, detail="Head crop not available")
     return FileResponse(str(p), media_type="image/jpeg")
 
 

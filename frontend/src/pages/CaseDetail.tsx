@@ -2,11 +2,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { fmtErr, get, post, upload } from "../api/client";
-import type { CaseOut, ClipOut, EpisodeOut, ExportOut, JobOut, SearchOut, TxnOut } from "../api/types";
+import type { CaseOut, ClipOut, EpisodeOut, ExportOut, JobOut, SearchOut } from "../api/types";
 import { useAuth } from "../auth";
 import { RiskBadge } from "../components/appearance";
-import { AuthImg, fmtBytes, GradeBadge, StatusChip } from "../components/face";
-import { type DetectedPerson, FaceMatchDrawer, fmtSegments } from "../components/FaceMatchDrawer";
+import { fmtBytes, StatusChip } from "../components/face";
 import { JobToasts } from "../components/jobs";
 import { Badge, Button, buttonClass, Card, Details, Empty, ErrorBox, KV, link, Mono, PageHeader, Progress, Section, Spinner } from "../components/ui";
 import { CaseFrame, useCaseProgress, type CaseProgress, type Hint, type StepId } from "../components/workflow";
@@ -128,12 +127,9 @@ function ClipList({ caseId, clips }: { caseId: string; clips: ClipOut[] }) {
                 <Link to={`/cases/${caseId}/clips/${c.id}`} className={buttonClass("primary", "sm")}>
                   View People
                 </Link>
-                <Link to={`/clips/${c.id}/setup`} className={buttonClass("outline", "sm")}>
-                  Setup
-                </Link>
                 {can("investigator") && ["tracked", "indexed"].includes(c.status) && (
-                  <Button size="sm" variant="ghost" onClick={() => reindex.mutate([c.id])} title={t("indexForSearchTitle")}>
-                    {t("indexForSearchBtn")}
+                  <Button size="sm" variant="outline" onClick={() => reindex.mutate([c.id])} title="Re-run face extraction and indexing for this video">
+                    Re-index
                   </Button>
                 )}
               </div>
@@ -184,17 +180,9 @@ function caseHint(caseId: string, p: CaseProgress | undefined, canUpload: boolea
 
 export default function CaseDetail() {
   const { id = "" } = useParams();
-  const [matchPerson, setMatchPerson] = useState<DetectedPerson | null>(null);
-  const casePeople = useQuery({
-    queryKey: ["case-people", id],
-    queryFn: () => get<{ case_id: string; people: DetectedPerson[] }>(`/cases/${id}/detected-people`),
-    refetchInterval: 6000,
-  });
-  const peopleList = Array.isArray(casePeople.data?.people) ? casePeople.data.people : [];
   const { t } = useI18n();
   const caseQ = useQuery({ queryKey: ["case", id], queryFn: () => get<CaseOut>(`/cases/${id}`) });
   const clips = useQuery({ queryKey: ["clips", id], queryFn: () => get<ClipOut[]>(`/cases/${id}/clips`), refetchInterval: 3000 });
-  const txns = useQuery({ queryKey: ["txns", id], queryFn: () => get<TxnOut[]>(`/cases/${id}/transactions`), refetchInterval: 3000 });
   const searches = useQuery({ queryKey: ["searches", id], queryFn: () => get<SearchOut[]>(`/cases/${id}/searches`) });
   const exports = useQuery({ queryKey: ["exports", id], queryFn: () => get<ExportOut[]>(`/cases/${id}/exports`) });
   const alerts = useQuery({ queryKey: ["case-alerts", id, 38, false], queryFn: () => get<EpisodeOut[]>(`/cases/${id}/alerts?min_score=38&include_dismissed=false`) });
@@ -255,100 +243,6 @@ export default function CaseDetail() {
         {can("investigator") && <ClipUploader caseId={id} />}
         <Card title={t("clipsCardTitle")}>{clips.data ? <ClipList caseId={id} clips={clips.data} /> : <Spinner />}</Card>
       </Section>
-      <Section
-        id="people"
-        title="People Detected in This Case"
-        description="Every unique person detected across all videos in this case. Click Run Face Match to search across all cases and videos."
-      >
-        <Card>
-          {casePeople.isLoading && <Spinner />}
-          {casePeople.error && <ErrorBox error={casePeople.error} />}
-          {!casePeople.isLoading && !peopleList.length && (
-            <Empty>No people detected yet. Upload a video above and wait for Colab GPU processing to finish.</Empty>
-          )}
-          {!!peopleList.length && (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {peopleList.map((person, idx) => {
-                const faces = Array.isArray(person.faces) ? person.faces : [];
-                const topFace = faces[0];
-                return (
-                  <div key={person.track_id} className="flex gap-3 rounded-control border border-line bg-raised/30 p-3">
-                    <div className="h-24 w-20 shrink-0 overflow-hidden rounded-control border border-line bg-black">
-                      {topFace ? (
-                        <AuthImg path={topFace.crop_url} className="h-full w-full object-cover" />
-                      ) : person.body_url ? (
-                        <AuthImg path={person.body_url} className="h-full w-full object-cover" />
-                      ) : (
-                        <div className="flex h-full items-center justify-center p-1 text-center text-[10px] text-muted">
-                          No image
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 text-xs">
-                      <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <Link to={`/cases/${id}/clips/${person.clip_id}`} className={`${link} truncate font-semibold`}>
-                            Person #{idx + 1}
-                          </Link>
-                          {topFace ? (
-                            <GradeBadge grade={topFace.grade} total={topFace.total} />
-                          ) : (
-                            <Badge tone="amber">Body only</Badge>
-                          )}
-                        </div>
-                        <div className="truncate text-muted">{person.clip_name}</div>
-                        <div className="text-muted">{fmtSegments(person.segments)}</div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button
-                          size="sm"
-                          disabled={!person.has_embedding}
-                          onClick={() => setMatchPerson(person)}
-                          title={
-                            person.has_embedding
-                              ? "Match this face against all cases and videos"
-                              : topFace
-                                ? "Re-run indexing to enable matching for this preview face"
-                                : "No face detected"
-                          }
-                        >
-                          Run Face Match
-                        </Button>
-                        <Link to={`/cases/${id}/clips/${person.clip_id}`} className={buttonClass("ghost", "sm")}>
-                          Faces
-                        </Link>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </Card>
-      </Section>
-      <Section title={t("transactionsSectionTitle")} description={t("transactionsSectionDesc")}>
-        <Card>
-          {!txns.data?.length ? (
-            <Empty>{t("noTxnsYet")}</Empty>
-          ) : (
-            <ul className="divide-y divide-line">
-              {txns.data.map((tItem) => (
-                <li key={tItem.id} className="flex flex-wrap items-center gap-x-4 gap-y-1 py-3 first:pt-0 last:pb-0">
-                  <div className="min-w-0 flex-1">
-                    <Link className={`${link} font-medium`} to={`/transactions/${tItem.id}`}>
-                      {tItem.txn_ref || `#${tItem.id}`}
-                    </Link>
-                    <div className="truncate text-xs text-muted">{tItem.clip_name}</div>
-                  </div>
-                  <span className="font-mono text-xs">{tItem.txn_time_journal.replace("T", " ")}</span>
-                  <span className="w-20 text-right font-mono text-xs">{tItem.amount != null ? tItem.amount.toLocaleString() : ""}</span>
-                  <StatusChip status={tItem.status} />
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
-      </Section>
       <Section title={t("resultsSectionTitle")} description={t("resultsSectionDesc")}>
         <Card>
           <div className="space-y-3 text-sm">
@@ -380,7 +274,6 @@ export default function CaseDetail() {
         </Card>
       </Section>
       <JobToasts caseId={id} />
-      <FaceMatchDrawer person={matchPerson} onClose={() => setMatchPerson(null)} />
     </CaseFrame>
   );
 }

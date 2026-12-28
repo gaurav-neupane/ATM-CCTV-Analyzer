@@ -353,6 +353,77 @@ async def upload_video_face_search(
         return _video_search_out(w, u, vfs)
 
 
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+@router.post("/face-search/image", response_model=S.VideoFaceSearchOut)
+async def upload_image_face_search(
+    file: UploadFile = File(...),
+    case_id: str | None = Form(default=None),
+    u: User = Depends(investigator),
+    s: Session = Depends(get_db),
+):
+    """Upload a single suspect photo and match every detected face against Milvus Lite via Colab."""
+    cid = (case_id or "").strip() or None
+    if cid:
+        case_or_404(s, u, cid)
+    s.close()
+
+    orig_name = os.path.basename(file.filename or "query.jpg")[:255]
+    ext = os.path.splitext(orig_name)[1].lower()
+    if ext not in IMAGE_EXTS:
+        raise APIError(400, "BAD_IMAGE", f"Unsupported image type '{ext}'. Use JPG, PNG, WebP, or BMP.")
+    limit = 32 * (1 << 20)
+    tmp = paths.tmp_dir() / f"{uuid.uuid4().hex}.part"
+    h = hashlib.sha256()
+    size = 0
+    search_id = str(uuid.uuid4())
+    try:
+        with open(tmp, "wb") as out:
+            while chunk := await file.read(1 << 20):
+                size += len(chunk)
+                if size > limit:
+                    raise APIError(413, "TOO_LARGE", "image exceeds 32 MB")
+                h.update(chunk)
+                out.write(chunk)
+        if size == 0:
+            raise APIError(400, "EMPTY", "empty file")
+        sdir = paths.face_search_dir(search_id)
+        sdir.mkdir(parents=True, exist_ok=True)
+        dest = sdir / f"original{ext}"
+        shutil.move(str(tmp), dest)
+        os.chmod(dest, stat.S_IREAD)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+    sha = h.hexdigest()
+    with write_session() as w:
+        vfs = VideoFaceSearch(
+            id=search_id,
+            orig_name=orig_name,
+            orig_path=paths.rel(dest),
+            orig_sha256=sha,
+            size=size,
+            case_id=cid,
+            created_by=u.id,
+        )
+        w.add(vfs)
+        w.flush()
+        j = enqueue(w, "video_face_search", {"search_id": search_id, "is_image": True}, case_id=cid, user_id=u.id)
+        vfs.job_id = j.id
+        audit.append(
+            w,
+            "image_face_search_started",
+            user_id=u.id,
+            role=u.role,
+            object_type="video_face_search",
+            object_id=search_id,
+            details={"orig_name": orig_name, "sha256": sha, "size": size, "case_id": cid, "job_id": j.id},
+        )
+        return _video_search_out(w, u, vfs)
+
+
 @router.get("/face-search/video", response_model=list[S.VideoFaceSearchOut])
 def list_video_face_searches(u: User = Depends(viewer), s: Session = Depends(get_db)):
     rows = s.exec(select(VideoFaceSearch).order_by(VideoFaceSearch.created_at.desc()).limit(30)).all()

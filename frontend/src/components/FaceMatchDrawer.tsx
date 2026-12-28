@@ -31,7 +31,12 @@ export interface DetectedPerson {
   indexed: boolean;
   has_embedding: boolean;
   low_quality_query?: boolean;
+  outside_zone?: boolean;
+  outside_reason?: string;
+  inside_atm_score?: number | null;
+  possible_duplicates?: { track_no: number; face_sim: number }[];
   body_url: string | null;
+  head_url?: string | null;
   merged_from: number[];
   note: string | null;
   faces: PersonFace[];

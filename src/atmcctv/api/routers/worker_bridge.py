@@ -146,6 +146,7 @@ def claim_job(response: Response) -> dict[str, Any] | None:
                 return None
             meta = {
                 "search_id": vfs.id,
+                "is_image": bool(payload.get("is_image")),
                 "video_url": f"/internal/worker/face-search/{vfs.id}/video",
             }
 
@@ -301,6 +302,12 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
         stats = dict(te.get("stats") or {})
         if te.get("segments"):
             stats["segments"] = te["segments"]
+        if te.get("outside_zone") is not None:
+            stats["outside_zone"] = bool(te.get("outside_zone"))
+        if te.get("outside_reason"):
+            stats["outside_reason"] = str(te.get("outside_reason"))
+        if te.get("inside_atm_score") is not None:
+            stats["inside_atm_score"] = float(te.get("inside_atm_score"))
         body_arc = te.get("body_file")
         if body_arc:
             safe_b = _safe_rel(body_arc)
@@ -310,6 +317,15 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
                 bp = bdir / "body.jpg"
                 bp.write_bytes(zf.read(safe_b))
                 stats["body_path"] = paths.rel(bp)
+        head_arc = te.get("head_file")
+        if head_arc:
+            safe_h = _safe_rel(head_arc)
+            if safe_h in zf.namelist():
+                bdir = paths.clip_dir(clip.case_id, clip.id) / "tracks" / str(track.track_no)
+                bdir.mkdir(parents=True, exist_ok=True)
+                hp = bdir / "head.jpg"
+                hp.write_bytes(zf.read(safe_h))
+                stats["head_path"] = paths.rel(hp)
         track.stats_json = stats
 
         # Clean previous faces / template for this track.

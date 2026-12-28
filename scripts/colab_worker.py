@@ -34,10 +34,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from atmcctv.core import embed as emb  # noqa: E402
+from atmcctv.core.body_reid import body_descriptor, dedup_tracks  # noqa: E402
 from atmcctv.core.faces import dense_pass  # noqa: E402
 from atmcctv.core.persons import coarse_pass, load_tracks, save_tracks  # noqa: E402
 from atmcctv.core.quality import prefilter, score_faces  # noqa: E402
 from atmcctv.core.registry import ModelRegistry  # noqa: E402
+from atmcctv.core.scene import detect_scene_anchors, score_track_inside_atm  # noqa: E402
 from atmcctv.core.select import select_best  # noqa: E402
 from atmcctv.media.probe import FrameSource  # noqa: E402
 from atmcctv.settings import get_config  # noqa: E402
@@ -127,46 +129,31 @@ class RemoteWorker:
         r.raise_for_status()
         return r.json()
 
-    def _filter_inside_atm(self, tracks: list, rois: dict, W: int, H: int, cam: str) -> list:
-        """Keep only tracks that are actually inside the ATM booth (ignore passersby outside)."""
-        from atmcctv.core.linking import point_in_polygon
-
-        if not tracks or W <= 0 or H <= 0:
-            return tracks
-        poly = (rois or {}).get("atm_zone")
-        if poly and len(poly) >= 3:
-            min_frac = float(self.cfg.coarse.get("atm_zone_min_frac", 0.30))
-            kept = []
-            for t in tracks:
-                inside = 0
-                for s in t.samples:
-                    if t.source == "face":
-                        cx, cy = (s.bbox[0] + s.bbox[2]) / 2.0, (s.bbox[1] + s.bbox[3]) / 2.0
-                    else:
-                        cx = (s.bbox[0] + s.bbox[2]) / 2.0
-                        cy = s.bbox[1] + 0.65 * (s.bbox[3] - s.bbox[1])
-                    if point_in_polygon(float(cx) / W, float(cy) / H, poly):
-                        inside += 1
-                if inside / max(1, len(t.samples)) >= min_frac:
-                    kept.append(t)
-            if len(kept) < len(tracks):
-                log.info("ATM-zone ROI filter: kept %d/%d tracks inside atm_zone", len(kept), len(tracks))
-            return kept
-
-        # Fallback when no atm_zone polygon is drawn: ignore tiny distant passersby outside the booth.
-        key = "min_person_h_frac_lobby" if cam == "lobby" else "min_person_h_frac_fascia"
-        min_h_frac = float(self.cfg.coarse.get(key, 0.15 if cam == "lobby" else 0.22))
-        kept = []
+    def _classify_inside_atm(
+        self, tracks: list, anchors: dict[str, Any] | None, rois: dict, W: int, H: int, cam: str
+    ) -> dict[int, dict[str, Any]]:
+        """Soft-tag every track with inside_atm_score / outside_zone (never hard-deletes)."""
+        flags: dict[int, dict[str, Any]] = {}
+        n_out = 0
         for t in tracks:
-            if t.source == "face":
-                kept.append(t)
-                continue
-            max_h = max(float(s.bbox[3] - s.bbox[1]) for s in t.samples) if t.samples else 0.0
-            if max_h / H >= min_h_frac:
-                kept.append(t)
-        if len(kept) < len(tracks):
-            log.info("ATM foreground size filter (%s>=%.2f): kept %d/%d tracks", key, min_h_frac, len(kept), len(tracks))
-        return kept
+            inside, score, reason, mode = score_track_inside_atm(t, anchors, rois, W, H, cam, self.cfg)
+            flags[t.track_id] = {
+                "outside_zone": not inside,
+                "inside_atm_score": score,
+                "outside_reason": "" if inside else reason,
+                "zone_mode": mode,
+            }
+            if not inside:
+                n_out += 1
+        if n_out:
+            log.info(
+                "Inside-ATM filter (%s): %d/%d tracks kept, %d soft-tagged likely_outside",
+                (anchors or {}).get("mode", "fallback"),
+                len(tracks) - n_out,
+                len(tracks),
+                n_out,
+            )
+        return flags
 
     def _run_coarse(self, job: dict[str, Any], job_dir: Path) -> Path:
         job_id = int(job["job_id"])
@@ -176,18 +163,30 @@ class RemoteWorker:
         rois = meta_in.get("rois") or {}
         rot = int(meta_in.get("rotation_deg", 0))
 
-        self.progress(job_id, 0.05, "running coarse tracking on Colab GPU", force=True)
+        self.progress(job_id, 0.05, "detecting ATM & door anchors on Colab GPU", force=True)
         with FrameSource(video_path, rot) as src:
+            anchors = detect_scene_anchors(src, self.registry, self.cfg) if not (rois.get("atm_zone") and len(rois["atm_zone"]) >= 3) else {
+                "mode": "atm_zone_polygon",
+                "atm_box": None,
+                "door_box": None,
+                "atm_conf": 0.0,
+                "door_conf": 0.0,
+            }
+            self.progress(job_id, 0.08, "running coarse tracking on Colab GPU", force=True)
             tracks, meta = coarse_pass(
                 src,
                 self.registry,
                 self.cfg,
                 cam,
-                progress=lambda f, m: self.progress(job_id, 0.05 + 0.85 * f, m),
+                progress=lambda f, m: self.progress(job_id, 0.08 + 0.82 * f, m),
                 focus=None,  # journal-free: always scan full clip
                 capture={},
             )
-            tracks = self._filter_inside_atm(tracks, rois, int(src.width), int(src.height), cam)
+            zone_flags = self._classify_inside_atm(tracks, anchors, rois, int(src.width), int(src.height), cam)
+
+        meta = dict(meta or {})
+        meta["scene"] = anchors
+        meta["zone_flags"] = {str(k): v for k, v in zone_flags.items()}
 
         tdir = job_dir / "tracks"
         npz_path, js_path = save_tracks(tracks, meta, tdir)
@@ -200,6 +199,7 @@ class RemoteWorker:
                     "t_start": t.t_start,
                     "t_end": t.t_end,
                     "n_samples": len(t.samples),
+                    **zone_flags.get(t.track_id, {}),
                 }
                 for t in tracks
             ],
@@ -215,6 +215,35 @@ class RemoteWorker:
         shutil.copy2(npz_path, cache_dir / "tracks.npz")
         shutil.copy2(js_path, cache_dir / "tracks.json")
         return zip_path
+
+    @staticmethod
+    def _extract_head_crop(src: FrameSource, track) -> np.ndarray | None:
+        """Fallback head/upper-body crop so even tiny/profile faces always return an image."""
+        if not track.samples:
+            return None
+        best = max(
+            track.samples,
+            key=lambda s: float((s.bbox[2] - s.bbox[0]) * (s.bbox[3] - s.bbox[1])) * max(0.1, float(s.conf)),
+        )
+        frame = src.get(best.pts)
+        if frame is None:
+            return None
+        H, W = frame.shape[:2]
+        x0, y0, x1, y1 = [float(v) for v in best.bbox]
+        w, h = max(1.0, x1 - x0), max(1.0, y1 - y0)
+        if track.source == "face":
+            X0 = max(0, int(x0 - 0.35 * w))
+            Y0 = max(0, int(y0 - 0.35 * h))
+            X1 = min(W, int(x1 + 0.35 * w))
+            Y1 = min(H, int(y1 + 0.35 * h))
+        else:
+            head_y1 = y0 + 0.42 * h
+            X0 = max(0, int(x0 - 0.15 * w))
+            Y0 = max(0, int(y0 - 0.12 * h))
+            X1 = min(W, int(x1 + 0.15 * w))
+            Y1 = min(H, int(head_y1 + 0.10 * h))
+        crop = frame[Y0:Y1, X0:X1]
+        return crop.copy() if crop.size else None
 
     @staticmethod
     def _extract_body_crop(src: FrameSource, track) -> np.ndarray | None:
@@ -339,15 +368,21 @@ class RemoteWorker:
         clip_id = meta_in["clip_id"]
         video_path = self.download_video(meta_in["video_url"], job_dir / "clip.mp4")
         cam = meta_in.get("camera_type", "fascia")
+        rois = meta_in.get("rois") or {}
         rot = int(meta_in.get("rotation_deg", 0))
 
         cache_dir = self.tmp_dir / "cache" / clip_id
         if (cache_dir / "tracks.npz").exists() and (cache_dir / "tracks.json").exists():
-            tracks, _meta = load_tracks(cache_dir)
+            tracks, meta = load_tracks(cache_dir)
         else:
             self.progress(job_id, 0.05, "recomputing coarse tracks on Colab GPU", force=True)
             with FrameSource(video_path, rot) as src:
-                tracks, _meta = coarse_pass(
+                anchors = (
+                    detect_scene_anchors(src, self.registry, self.cfg)
+                    if not (rois.get("atm_zone") and len(rois["atm_zone"]) >= 3)
+                    else {"mode": "atm_zone_polygon", "atm_box": None, "door_box": None}
+                )
+                tracks, meta = coarse_pass(
                     src,
                     self.registry,
                     self.cfg,
@@ -355,22 +390,34 @@ class RemoteWorker:
                     progress=lambda f, m: self.progress(job_id, 0.05 + 0.30 * f, m),
                     focus=None,
                 )
+                zf_map = self._classify_inside_atm(tracks, anchors, rois, int(src.width), int(src.height), cam)
+                meta = dict(meta or {})
+                meta["scene"] = anchors
+                meta["zone_flags"] = {str(k): v for k, v in zf_map.items()}
 
-        # Lower cutoff so distant/smaller faces still get checked, AND save a body fallback for EVERY track.
+        zone_flags_raw = (meta or {}).get("zone_flags") or {}
+        def _zflag(tid: int) -> dict[str, Any]:
+            return zone_flags_raw.get(str(tid)) or {"outside_zone": False, "inside_atm_score": 1.0, "outside_reason": ""}
+
+        # Split tracks into: outside (soft-tagged, body only), small inside (head+body fallback), big inside (dense).
         min_h = max(90.0, 6.0 * float(self.cfg.quality.iod_min_px))
-        big = [t for t in tracks if t.source == "face" or max(s.bbox[3] - s.bbox[1] for s in t.samples) >= min_h]
-        small = [t for t in tracks if t not in big]
+        outside = [t for t in tracks if _zflag(t.track_id).get("outside_zone")]
+        inside = [t for t in tracks if not _zflag(t.track_id).get("outside_zone")]
+        big = [t for t in inside if t.source == "face" or max(s.bbox[3] - s.bbox[1] for s in t.samples) >= min_h]
+        small = [t for t in inside if t not in big]
         max_show = int(self.cfg.search.faces_per_track)
 
         emb_arrays: dict[str, np.ndarray] = {}
+        body_descs: dict[int, np.ndarray] = {}
         track_entries: list[dict[str, Any]] = []
         zip_path = job_dir / f"index_{job_id}.zip"
 
         with FrameSource(video_path, rot) as src, zipfile.ZipFile(
             zip_path, "w", compression=zipfile.ZIP_DEFLATED
         ) as zf:
-            # 1) Save fallback body crop for small tracks so NO detected person is ever blank.
-            for pt in small:
+            # 0) Soft-tagged outside-the-ATM tracks: save body.jpg only, skip dense/Milvus.
+            for pt in outside:
+                zf_info = _zflag(pt.track_id)
                 body_arc = None
                 bc = self._extract_body_crop(src, pt)
                 if bc is not None:
@@ -382,14 +429,61 @@ class RemoteWorker:
                         "track_no": pt.track_id,
                         "face_visible_frac": 0.0,
                         "body_file": body_arc,
+                        "head_file": None,
+                        "outside_zone": True,
+                        "outside_reason": zf_info.get("outside_reason", ""),
+                        "inside_atm_score": zf_info.get("inside_atm_score", 0.0),
                         "segments": segs,
-                        "stats": {"segments": segs, "note": "body only (face too small)"},
+                        "stats": {
+                            "segments": segs,
+                            "outside_zone": True,
+                            "outside_reason": zf_info.get("outside_reason", ""),
+                            "inside_atm_score": zf_info.get("inside_atm_score", 0.0),
+                            "note": zf_info.get("outside_reason") or "likely outside ATM",
+                        },
                         "template_key": None,
                         "faces": [],
                     }
                 )
 
-            # 2) Run dense face pass on eligible tracks (full frame rate by default in config).
+            # 1) Small inside tracks: ALWAYS save head crop + body crop so no detected person is ever blank.
+            for pt in small:
+                zf_info = _zflag(pt.track_id)
+                body_arc = None
+                bc = self._extract_body_crop(src, pt)
+                if bc is not None:
+                    body_arc = f"body/t{pt.track_id}.jpg"
+                    zf.writestr(body_arc, _encode_jpg(bc))
+                    bd = body_descriptor(bc)
+                    if bd is not None:
+                        body_descs[pt.track_id] = bd
+                head_arc = None
+                hc = self._extract_head_crop(src, pt)
+                if hc is not None:
+                    head_arc = f"head/t{pt.track_id}.jpg"
+                    zf.writestr(head_arc, _encode_jpg(hc))
+                segs = [{"t_start": round(float(pt.t_start), 2), "t_end": round(float(pt.t_end), 2)}]
+                track_entries.append(
+                    {
+                        "track_no": pt.track_id,
+                        "face_visible_frac": 0.0,
+                        "body_file": body_arc,
+                        "head_file": head_arc,
+                        "outside_zone": False,
+                        "inside_atm_score": zf_info.get("inside_atm_score", 1.0),
+                        "segments": segs,
+                        "stats": {
+                            "segments": segs,
+                            "outside_zone": False,
+                            "inside_atm_score": zf_info.get("inside_atm_score", 1.0),
+                            "note": "face too small (head & body crop saved)",
+                        },
+                        "template_key": None,
+                        "faces": [],
+                    }
+                )
+
+            # 2) Run dense face pass on eligible inside tracks (full frame rate by default in config).
             dense_res = (
                 dense_pass(
                     src,
@@ -404,6 +498,7 @@ class RemoteWorker:
             )
 
             for i, pt in enumerate(big):
+                zf_info = _zflag(pt.track_id)
                 self.progress(job_id, 0.75 + 0.18 * i / max(1, len(big)), f"scoring track {i + 1}/{len(big)}")
                 obs, stats = dense_res.pop(pt.track_id)
                 # Larger time-stratified pool so sharp frontal moments are never starved.
@@ -426,6 +521,16 @@ class RemoteWorker:
                 if bc is not None:
                     body_arc = f"body/t{pt.track_id}.jpg"
                     zf.writestr(body_arc, _encode_jpg(bc))
+                    bd = body_descriptor(bc)
+                    if bd is not None:
+                        body_descs[pt.track_id] = bd
+
+                head_arc = None
+                if not show:
+                    hc = self._extract_head_crop(src, pt)
+                    if hc is not None:
+                        head_arc = f"head/t{pt.track_id}.jpg"
+                        zf.writestr(head_arc, _encode_jpg(hc))
 
                 # Embed strict searchable faces when available; otherwise embed the best detected
                 # face(s) as a low-quality query fallback so "Run Face Match" stays enabled in the UI.
@@ -498,6 +603,9 @@ class RemoteWorker:
                         "track_no": pt.track_id,
                         "face_visible_frac": stats.face_visible_frac,
                         "body_file": body_arc,
+                        "head_file": head_arc,
+                        "outside_zone": False,
+                        "inside_atm_score": zf_info.get("inside_atm_score", 1.0),
                         "segments": segs,
                         "stats": {
                             "frames": stats.frames,
@@ -505,6 +613,8 @@ class RemoteWorker:
                             "faces_scored": len(scored),
                             "searchable": sum(1 for f in scored if f.q.searchable),
                             "low_quality_query": low_quality_emb,
+                            "outside_zone": False,
+                            "inside_atm_score": zf_info.get("inside_atm_score", 1.0),
                             "segments": segs,
                         },
                         "template_key": tmpl_key,
@@ -512,12 +622,22 @@ class RemoteWorker:
                     }
                 )
 
-            # 3) Deduplicate same person across multiple timestamps inside this clip.
-            sim_thresh = float((self.cfg.get("dedup") or {}).get("face_sim", 0.50))
+            # 3) Intra-video 2-signal (Face + Body/Clothing) deduplication with time-overlap guard.
+            dcfg = self.cfg.get("dedup") or {}
             before_n = len(track_entries)
-            track_entries = self._dedup_clip_tracks(track_entries, emb_arrays, sim_thresh=sim_thresh, max_faces=max_show)
+            track_entries = dedup_tracks(
+                track_entries,
+                emb_arrays,
+                body_descs,
+                face_sim_auto=float(dcfg.get("face_sim", 0.45)),
+                face_sim_min=float(dcfg.get("face_sim_min", 0.25)),
+                body_sim_auto=float(dcfg.get("body_sim", 0.82)),
+                possible_dup_sim=float(dcfg.get("possible_dup_sim", 0.32)),
+                max_overlap_s=float(dcfg.get("max_overlap_s", 1.0)),
+                max_faces=max_show,
+            )
             if len(track_entries) < before_n:
-                log.info("Deduplicated clip %s: %d -> %d unique people (sim>=%.2f)", clip_id, before_n, len(track_entries), sim_thresh)
+                log.info("Deduplicated clip %s: %d -> %d tracks (2-signal Face+Body)", clip_id, before_n, len(track_entries))
 
             ebuf = io.BytesIO()
             np.savez(ebuf, **emb_arrays)
@@ -573,12 +693,104 @@ class RemoteWorker:
     def _run_video_face_search(self, job: dict[str, Any], job_dir: Path) -> Path:
         job_id = int(job["job_id"])
         meta_in = job["meta"]
-        video_path = self.download_video(meta_in["video_url"], job_dir / "search.mp4")
+        is_image = bool(meta_in.get("is_image"))
+        dl_name = "search.img" if is_image else "search.mp4"
+        video_path = self.download_video(meta_in["video_url"], job_dir / dl_name)
 
-        self.progress(job_id, 0.10, "detecting people and faces on Colab GPU", force=True)
         emb_arrays: dict[str, np.ndarray] = {}
         track_entries: list[dict[str, Any]] = []
         zip_path = job_dir / f"vfs_{job_id}.zip"
+
+        if is_image:
+            from atmcctv.core.detview import detview, frame_p95_luma
+            from atmcctv.core.faces import align, crop_with_margin, crop_with_origin
+            from atmcctv.core.types import FaceObs
+
+            self.progress(job_id, 0.25, "detecting faces in uploaded image on Colab GPU", force=True)
+            img = cv2.imread(str(video_path))
+            if img is None:
+                raise RuntimeError("Could not decode uploaded image")
+            H, W = img.shape[:2]
+            fdet = self.registry.face_det()
+            view, corrected = detview(img, self.cfg)
+            dets = fdet.detect(view)
+            if not dets:
+                dets = fdet.detect(img)
+                corrected = False
+            p95 = float(frame_p95_luma(img))
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for i, d in enumerate(dets):
+                    b = np.asarray(d.bbox[:4], np.float32)
+                    lmk = np.asarray(d.landmarks, np.float32)
+                    fcrop, forigin = crop_with_origin(img, b, 0.15, square=True)
+                    aligned = align(img, lmk)
+                    raw_crop = crop_with_margin(img, b, 0.25)
+                    obs = [
+                        FaceObs(
+                            track_id=i + 1,
+                            frame_idx=0,
+                            pts=0.0,
+                            bbox=b,
+                            lmk5=lmk,
+                            det_conf=float(d.confidence),
+                            aligned=aligned,
+                            raw_crop=raw_crop,
+                            head_out_of_frame=False,
+                            frame_shape=(H, W),
+                            touches_edge=bool(b[0] <= 2 or b[1] <= 2 or b[2] >= W - 2 or b[3] >= H - 2),
+                            detview_corrected=bool(corrected),
+                            frame_p95_luma=p95,
+                            face_crop=fcrop,
+                            face_crop_origin=forigin,
+                        )
+                    ]
+                    scored = score_faces(obs, self.registry, self.cfg)
+                    sf = scored[0]
+                    key = f"t{i + 1}_f0"
+                    crop_arc = f"faces/{key}_crop.png"
+                    aligned_arc = f"faces/{key}_aligned.png"
+                    zf.writestr(crop_arc, _encode_png(sf.obs.raw_crop))
+                    zf.writestr(aligned_arc, _encode_png(sf.obs.aligned))
+                    vecs = emb.embed(
+                        self.registry,
+                        [sf.obs.aligned],
+                        enhanced=[False],
+                        searchable=[True],
+                        batch=1,
+                    )
+                    tmpl_key = f"t{i + 1}_tmpl"
+                    emb_arrays[tmpl_key] = vecs[0].astype(np.float32)
+                    track_entries.append(
+                        {
+                            "track_no": i + 1,
+                            "source": "image",
+                            "t_start": 0.0,
+                            "t_end": 0.0,
+                            "faces_scored": 1,
+                            "searchable_count": 1 if sf.q.searchable else 0,
+                            "skipped_reason": None,
+                            "template_key": tmpl_key,
+                            "best_faces": [
+                                {
+                                    "key": key,
+                                    "pts": 0.0,
+                                    "total": float(sf.q.total),
+                                    "grade": sf.q.grade,
+                                    "searchable": bool(sf.q.searchable),
+                                    "flags": list(sf.q.flags),
+                                    "crop_file": crop_arc,
+                                    "aligned_file": aligned_arc,
+                                }
+                            ],
+                        }
+                    )
+                ebuf = io.BytesIO()
+                np.savez(ebuf, **emb_arrays)
+                zf.writestr("embeddings.npz", ebuf.getvalue())
+                zf.writestr("manifest.json", json.dumps({"tracks": track_entries}))
+            return zip_path
+
+        self.progress(job_id, 0.10, "detecting people and faces on Colab GPU", force=True)
 
         with FrameSource(video_path, 0) as src, zipfile.ZipFile(
             zip_path, "w", compression=zipfile.ZIP_DEFLATED
@@ -601,6 +813,41 @@ class RemoteWorker:
             small = [t for t in tracks if t not in big]
 
             for pt in small:
+                best_faces: list[dict[str, Any]] = []
+                hc = self._extract_head_crop(src, pt)
+                bc = self._extract_body_crop(src, pt)
+                if hc is not None:
+                    key = f"t{pt.track_id}_head"
+                    crop_arc = f"faces/{key}_crop.png"
+                    zf.writestr(crop_arc, _encode_png(hc))
+                    best_faces.append(
+                        {
+                            "key": key,
+                            "pts": float(pt.t_start),
+                            "total": 0.0,
+                            "grade": "C",
+                            "searchable": False,
+                            "flags": ["LOW_RES", "FALLBACK_HEAD_CROP"],
+                            "crop_file": crop_arc,
+                            "aligned_file": crop_arc,
+                        }
+                    )
+                elif bc is not None:
+                    key = f"t{pt.track_id}_body"
+                    crop_arc = f"faces/{key}_crop.png"
+                    zf.writestr(crop_arc, _encode_png(bc))
+                    best_faces.append(
+                        {
+                            "key": key,
+                            "pts": float(pt.t_start),
+                            "total": 0.0,
+                            "grade": "C",
+                            "searchable": False,
+                            "flags": ["LOW_RES", "FALLBACK_BODY_CROP"],
+                            "crop_file": crop_arc,
+                            "aligned_file": crop_arc,
+                        }
+                    )
                 track_entries.append(
                     {
                         "track_no": pt.track_id,
@@ -609,9 +856,9 @@ class RemoteWorker:
                         "t_end": float(pt.t_end),
                         "faces_scored": 0,
                         "searchable_count": 0,
-                        "skipped_reason": f"person box shorter than {min_h:.0f} px (face too small)",
+                        "skipped_reason": f"face too small (person box < {min_h:.0f} px); fallback crop returned",
                         "template_key": None,
-                        "best_faces": [],
+                        "best_faces": best_faces,
                     }
                 )
 
@@ -660,6 +907,26 @@ class RemoteWorker:
                             "aligned_file": aligned_arc,
                         }
                     )
+                if not best_faces:
+                    hc = self._extract_head_crop(src, pt)
+                    fc = hc if hc is not None else self._extract_body_crop(src, pt)
+                    if fc is not None:
+                        tag = "head" if hc is not None else "body"
+                        key = f"t{pt.track_id}_{tag}"
+                        crop_arc = f"faces/{key}_crop.png"
+                        zf.writestr(crop_arc, _encode_png(fc))
+                        best_faces.append(
+                            {
+                                "key": key,
+                                "pts": float(pt.t_start),
+                                "total": 0.0,
+                                "grade": "C",
+                                "searchable": False,
+                                "flags": ["NO_FACE_DET", f"FALLBACK_{tag.upper()}_CROP"],
+                                "crop_file": crop_arc,
+                                "aligned_file": crop_arc,
+                            }
+                        )
 
                 tmpl_key = None
                 skipped_reason = None

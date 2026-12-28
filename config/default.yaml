@@ -48,7 +48,7 @@ det:
 coarse:
   sample_fps: 5
   person_conf: 0.30
-  lost_s: 5
+  lost_s: 8
   min_track_s: 1.0
   merge_gap_s: 2.0
   imgsz: 640
@@ -100,19 +100,37 @@ linking:
     fascia: {overlap: 0.30, dwell: 0.40, proximity: 0.15, closeness: 0.15}
     lobby:  {overlap: 0.30, dwell: 0.25, hand: 0.25, proximity: 0.10, closeness: 0.10}
 
+scene:
+  auto_detect: true          # per-video YOLO-World ATM + door detection on median background frame
+  yolo_world_model: yolov8s-worldv2.pt
+  median_samples: 7
+  det_conf: 0.20
+  atm_prompts: ["atm machine", "cash machine", "bank kiosk"]
+  door_prompts: ["glass door", "entrance door", "door"]
+  atm_zone_min_inside_s: 1.0
+  proximity_radius_h: 1.35
+  min_dwell_s: 2.0
+  max_passby_speed: 0.25
+  inside_atm_thresh: 0.45
+  fallback_thresh: 0.38
+
 dense:
   pad_s: 2.0
   upper_body_frac: 0.45
   margin: 0.15
   face_conf: 0.28            # lower threshold for better recall on dark/angled/blurry CCTV faces
   face_input_size: 480       # balanced SCRFD crop size for both fascia and lobby footage
-  min_iod_skip: 8.0          # skip microscopic detections before align/crop copies
+  min_iod_skip: 0.0          # keep even tiny faces for display (quality.iod_min_px still gates searchability)
   max_anchor_dist: 0.35
   batch: 32
   hold_s: 0.4
 
 dedup:
-  face_sim: 0.50             # merge duplicate tracks of the same person within one video
+  face_sim: 0.45             # auto-merge same person within ONE video if pairwise max AdaFace sim >= this
+  face_sim_min: 0.25         # minimum face sim required alongside strong clothing/body match
+  body_sim: 0.82             # intra-video clothing HSV cosine similarity (never used for cross-video matching)
+  possible_dup_sim: 0.32     # borderline range flagged in UI as possible duplicate
+  max_overlap_s: 1.0         # hard guard: never merge tracks coexisting longer than this
 
 quality:
   weights: {fiqa: 0.30, sharpness: 0.15, pose: 0.15, illumination: 0.10, occlusion: 0.15, resolution: 0.15}

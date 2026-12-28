@@ -335,6 +335,23 @@ class ModelRegistry:
             pass
         return d
 
+    def yolo_world(self):
+        """Optional zero-shot YOLO-World model for per-video ATM + door anchor detection."""
+        def _load():
+            sc = self.cfg.get("scene") if hasattr(self.cfg, "get") else {}
+            fname = str((sc or {}).get("yolo_world_model", "yolov8s-worldv2.pt"))
+            p = self.mdir / fname
+            if not p.exists():
+                log.warning("YOLO-World weights not found at %s; auto scene anchor detection disabled", p)
+                return None
+            from ultralytics import YOLOWorld
+
+            self.files["yolo_world"] = p.name
+            self.providers["yolo_world"] = self.device
+            return YOLOWorld(str(p))
+
+        return self._get("yolo_world", _load)
+
     def warmup(self) -> None:
         dummy = np.zeros((640, 640, 3), np.uint8)
         self.person_pose().predict(dummy, quantize=self.precision, verbose=False, device=self.device)

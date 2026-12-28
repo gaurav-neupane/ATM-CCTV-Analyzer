@@ -1,9 +1,10 @@
-import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { get, mediaUrl } from "../api/client";
-import type { VideoFaceMatchTrackOut, VideoFaceSearchOut, VideoQueryTrackOut } from "../api/types";
+import { fmtErr, get, mediaUrl, upload } from "../api/client";
+import type { CaseOut, VideoFaceMatchTrackOut, VideoFaceSearchOut, VideoQueryTrackOut } from "../api/types";
 import { AuthImg, FlagChips, fmtBytes, fmtTime, GradeBadge, StatusChip } from "../components/face";
+import { type DetectedPerson, FaceMatchDrawer, fmtSegments } from "../components/FaceMatchDrawer";
 import {
   Badge,
   Button,
@@ -225,12 +226,91 @@ function QueryTrackSection({
   );
 }
 
+function ImageFaceSearchBox({ onStarted }: { onStarted: (res: VideoFaceSearchOut) => void }) {
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const [prog, setProg] = useState(0);
+  const [err, setErr] = useState<string | null>(null);
+  const [drag, setDrag] = useState(false);
+
+  const send = useCallback(
+    async (file: File) => {
+      setErr(null);
+      setBusy(true);
+      setProg(0);
+      try {
+        const fd = new FormData();
+        fd.append("file", file);
+        const res = await upload<VideoFaceSearchOut>("/face-search/image", fd, (p) => setProg(p));
+        qc.invalidateQueries({ queryKey: ["video-face-searches"] });
+        onStarted(res);
+      } catch (e) {
+        setErr(fmtErr(e));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [onStarted, qc],
+  );
+
+  return (
+    <div className="space-y-3">
+      <label
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDrag(true);
+        }}
+        onDragLeave={() => setDrag(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDrag(false);
+          const f = e.dataTransfer.files?.[0];
+          if (f) send(f);
+        }}
+        className={`flex cursor-pointer flex-col items-center justify-center gap-1 rounded-card border border-dashed px-4 py-8 text-sm transition-colors ${
+          drag ? "border-accent bg-accent/10" : "border-line hover:bg-raised/40"
+        }`}
+      >
+        <span className="font-medium text-fg">Drop a suspect photo here, or click to upload</span>
+        <span className="text-xs text-muted">JPG, PNG, WebP, or BMP · Matches against faces extracted across all cases &amp; videos</span>
+        <input
+          type="file"
+          accept="image/jpeg,image/png,image/webp,image/bmp"
+          className="sr-only"
+          disabled={busy}
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) send(f);
+            e.target.value = "";
+          }}
+        />
+      </label>
+      {busy && <Progress value={prog} />}
+      {err && <ErrorBox error={err} />}
+    </div>
+  );
+}
+
 export default function FaceSearchPage() {
   const { id } = useParams();
   const nav = useNavigate();
   const { t } = useI18n();
   const [minSim, setMinSim] = useState(0.25);
   const [play, setPlay] = useState<VideoFaceMatchTrackOut | null>(null);
+  const [uploadTab, setUploadTab] = useState<"image" | "video">("image");
+  const [selectedCaseId, setSelectedCaseId] = useState("");
+  const [matchPerson, setMatchPerson] = useState<DetectedPerson | null>(null);
+
+  const casesQ = useQuery({
+    queryKey: ["cases"],
+    queryFn: () => get<CaseOut[]>("/cases"),
+  });
+  const casePeopleQ = useQuery({
+    queryKey: ["case-people", selectedCaseId],
+    queryFn: () => get<{ case_id: string; people: DetectedPerson[] }>(`/cases/${selectedCaseId}/detected-people`),
+    enabled: !!selectedCaseId,
+  });
+  const casePeople = Array.isArray(casePeopleQ.data?.people) ? casePeopleQ.data.people : [];
 
   const listQ = useQuery({
     queryKey: ["video-face-searches"],
@@ -266,8 +346,110 @@ export default function FaceSearchPage() {
     <div className="space-y-6">
       <PageHeader title={t("faceSearchTitle")} description={t("faceSearchDesc")} />
 
-      <Card title={t("uploadFootageTitle")}>
-        <VideoFaceSearchBox onStarted={(res) => nav(`/face-search/${res.id}`)} />
+      <Card
+        title="Match by Uploaded Photo or Video"
+        actions={
+          <div className="flex items-center gap-1 rounded-control border border-line bg-bg/50 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setUploadTab("image")}
+              className={`rounded-control px-2.5 py-1 font-medium ${uploadTab === "image" ? "bg-accent text-white" : "text-muted hover:text-fg"}`}
+            >
+              Upload Photo
+            </button>
+            <button
+              type="button"
+              onClick={() => setUploadTab("video")}
+              className={`rounded-control px-2.5 py-1 font-medium ${uploadTab === "video" ? "bg-accent text-white" : "text-muted hover:text-fg"}`}
+            >
+              Upload Video
+            </button>
+          </div>
+        }
+      >
+        {uploadTab === "image" ? (
+          <ImageFaceSearchBox onStarted={(res) => nav(`/face-search/${res.id}`)} />
+        ) : (
+          <VideoFaceSearchBox onStarted={(res) => nav(`/face-search/${res.id}`)} />
+        )}
+      </Card>
+
+      <Card
+        title="Match a Face Detected in a Case"
+        description="Select a case to view its detected faces and run a face match on any person across all cases & videos."
+        actions={
+          <Select
+            value={selectedCaseId}
+            onChange={(e) => setSelectedCaseId(e.target.value)}
+            className="h-9 min-w-[220px] text-xs"
+          >
+            <option value="">Select a case…</option>
+            {(casesQ.data || []).map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.ref_no} — {c.title}
+              </option>
+            ))}
+          </Select>
+        }
+      >
+        {!selectedCaseId && (
+          <Empty>Choose a case from the dropdown above to browse its detected faces and run matching.</Empty>
+        )}
+        {selectedCaseId && casePeopleQ.isLoading && <Spinner />}
+        {selectedCaseId && casePeopleQ.error && <ErrorBox error={casePeopleQ.error} />}
+        {selectedCaseId && !casePeopleQ.isLoading && !casePeople.length && (
+          <Empty>No faces/people detected in this case yet.</Empty>
+        )}
+        {selectedCaseId && !!casePeople.length && (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {casePeople.map((person, idx) => {
+              const topFace = person.faces?.[0];
+              return (
+                <div key={person.track_id} className="flex gap-3 rounded-control border border-line bg-raised/30 p-3">
+                  <div className="h-24 w-20 shrink-0 overflow-hidden rounded-control border border-line bg-black">
+                    {topFace ? (
+                      <AuthImg path={topFace.crop_url} className="h-full w-full object-cover" />
+                    ) : person.head_url ? (
+                      <AuthImg path={person.head_url} className="h-full w-full object-cover" />
+                    ) : person.body_url ? (
+                      <AuthImg path={person.body_url} className="h-full w-full object-cover" />
+                    ) : (
+                      <div className="flex h-full items-center justify-center p-1 text-center text-[10px] text-muted">
+                        No image
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 text-xs">
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-semibold text-fg">
+                          Person #{idx + 1} <span className="font-mono font-normal text-muted">(#{person.track_no})</span>
+                        </span>
+                        {topFace ? (
+                          <GradeBadge grade={topFace.grade} total={topFace.total} />
+                        ) : (
+                          <Badge tone="amber">Fallback</Badge>
+                        )}
+                      </div>
+                      <div className="truncate text-muted">{person.clip_name}</div>
+                      <div className="text-muted">{fmtSegments(person.segments)}</div>
+                    </div>
+                    <div>
+                      <Button
+                        size="sm"
+                        disabled={!person.has_embedding}
+                        onClick={() => setMatchPerson(person)}
+                        title={person.has_embedding ? "Match this face against all cases & videos" : "No face embedding available"}
+                      >
+                        Run Face Match
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </Card>
 
       {activeQ.isLoading && activeId && <Spinner />}
@@ -395,6 +577,7 @@ export default function FaceSearchPage() {
       </Card>
 
       <PlayMatchDialog hit={play} onClose={() => setPlay(null)} />
+      <FaceMatchDrawer person={matchPerson} onClose={() => setMatchPerson(null)} />
     </div>
   );
 }
