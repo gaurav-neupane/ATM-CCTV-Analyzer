@@ -191,9 +191,6 @@ class MotionGate:
         out = []
         for g in groups:
             if len(g) < mc["min_hits"] and clip_duration > 6.0:
-                # Retain single-hit moving detections as low-confidence windows instead of discarding brief visits.
-                if any(h.moving for h in g):
-                    out.append(g)
                 continue
             if any(h.moving for h in g):
                 out.append(g)

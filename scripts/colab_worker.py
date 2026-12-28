@@ -180,7 +180,7 @@ class RemoteWorker:
                 cam,
                 progress=lambda f, m: self.progress(job_id, 0.08 + 0.82 * f, m),
                 focus=None,  # journal-free: always scan full clip
-                capture=None,
+                capture={},
             )
             zone_flags = self._classify_inside_atm(tracks, anchors, rois, int(src.width), int(src.height), cam)
 
@@ -267,6 +267,101 @@ class RemoteWorker:
         Y1 = min(H, int(y1 + 0.10 * h))
         crop = frame[Y0:Y1, X0:X1]
         return crop.copy() if crop.size else None
+
+    @staticmethod
+    def _dedup_clip_tracks(
+        entries: list[dict[str, Any]],
+        emb_arrays: dict[str, np.ndarray],
+        sim_thresh: float = 0.50,
+        max_faces: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Merge duplicate tracks of the same person within one video using AdaFace cosine similarity."""
+        n = len(entries)
+        if n <= 1:
+            return entries
+        parent = list(range(n))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a: int, b: int) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        tmpls: dict[int, np.ndarray] = {}
+        for i, e in enumerate(entries):
+            tk = e.get("template_key")
+            if tk and tk in emb_arrays:
+                v = emb_arrays[tk].astype(np.float32)
+                norm = float(np.linalg.norm(v))
+                if norm > 0:
+                    tmpls[i] = v / norm
+
+        idxs = sorted(tmpls.keys())
+        for ii in range(len(idxs)):
+            i = idxs[ii]
+            vi = tmpls[i]
+            for jj in range(ii + 1, len(idxs)):
+                j = idxs[jj]
+                if float(np.dot(vi, tmpls[j])) >= sim_thresh:
+                    union(i, j)
+
+        groups: dict[int, list[int]] = {}
+        for i in range(n):
+            groups.setdefault(find(i), []).append(i)
+
+        merged: list[dict[str, Any]] = []
+        for member_idxs in groups.values():
+            if len(member_idxs) == 1:
+                merged.append(entries[member_idxs[0]])
+                continue
+            # Pick canonical track with highest searchable face count / best face score.
+            canon_i = max(
+                member_idxs,
+                key=lambda i: (
+                    sum(1 for f in entries[i]["faces"] if f.get("searchable")),
+                    max((f.get("total", 0.0) for f in entries[i]["faces"]), default=0.0),
+                ),
+            )
+            canon = dict(entries[canon_i])
+            # Union all timestamp segments in chronological order.
+            segs: list[dict[str, float]] = []
+            for i in member_idxs:
+                segs.extend(entries[i].get("segments") or [])
+            segs.sort(key=lambda s: s["t_start"])
+            canon["segments"] = segs
+            canon["merged_track_nos"] = [entries[i]["track_no"] for i in member_idxs if i != canon_i]
+            # Pool faces across merged tracks and keep the sharpest / highest-scoring ones.
+            pooled_faces = [f for i in member_idxs for f in entries[i].get("faces", [])]
+            pooled_faces.sort(key=lambda f: (1 if f.get("searchable") else 0, float(f.get("total", 0.0))), reverse=True)
+            canon["faces"] = pooled_faces[:max_faces]
+            # Recompute merged template from all pooled searchable embeddings.
+            vec_list, tot_list = [], []
+            for f in canon["faces"]:
+                ek = f.get("emb_key")
+                if f.get("searchable") and ek and ek in emb_arrays:
+                    vec_list.append(emb_arrays[ek].astype(np.float32))
+                    tot_list.append(float(f.get("total", 50.0)))
+            if vec_list:
+                t_vec, _ = emb.template(np.stack(vec_list), tot_list)
+                t_key = f"t{canon['track_no']}_tmpl"
+                emb_arrays[t_key] = t_vec.astype(np.float32)
+                canon["template_key"] = t_key
+            if not canon.get("body_file"):
+                for i in member_idxs:
+                    if entries[i].get("body_file"):
+                        canon["body_file"] = entries[i]["body_file"]
+                        break
+            stats = dict(canon.get("stats") or {})
+            stats["segments"] = segs
+            stats["merged_from"] = canon["merged_track_nos"]
+            canon["stats"] = stats
+            merged.append(canon)
+        return merged
 
     def _run_index(self, job: dict[str, Any], job_dir: Path) -> Path:
         job_id = int(job["job_id"])
@@ -447,10 +542,10 @@ class RemoteWorker:
                         head_arc = f"head/t{pt.track_id}.jpg"
                         zf.writestr(head_arc, _encode_jpg(hc))
 
-                # Embed strict searchable faces only; non-searchable Grade C crops stay viewable
-                # in the UI (`show`) but are never embedded or indexed into Milvus.
-                embed_targets = list(picks)
-                low_quality_emb = False
+                # Embed strict searchable faces when available; otherwise embed the best detected
+                # face(s) as a low-quality query fallback so "Run Face Match" stays enabled in the UI.
+                embed_targets = picks if picks else show[:1]
+                low_quality_emb = (not picks) and bool(embed_targets)
                 vecs = None
                 tmpl_key = None
                 weights: list[float] = []

@@ -255,37 +255,24 @@ def dense_pass(
                 if (pool and len(prepared) > 1)
                 else [fdet.detect(p[8]) for p in prepared]
             )
-            # Global greedy 1:1 face-to-track assignment so two overlapping tracks
-            # cannot claim the exact same face detection in one frame.
-            candidates = []
-            for pi, ((tid, box, fbox, anchor, norm_h, head_visible, x0, y0, _view, corrected, stats), dets) in enumerate(
-                zip(prepared, det_lists)
+            for (tid, box, fbox, anchor, norm_h, head_visible, x0, y0, _view, corrected, stats), dets in zip(
+                prepared, det_lists
             ):
                 if not dets:
                     continue
                 ebox = _expand(box, 1.2) if sources[tid] == "person" else _expand(fbox, 3.0)
+                best, best_d = None, 1e9
                 for d in dets:
                     b = d.bbox[:4] + np.array([x0, y0, x0, y0])
                     cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
                     if not (ebox[0] <= cx <= ebox[2] and ebox[1] <= cy <= ebox[3]):
                         continue
                     dist = float(np.hypot(cx - anchor[0], cy - anchor[1]) / norm_h)
-                    if dist <= max_d:
-                        candidates.append((dist, pi, d, b))
-
-            candidates.sort(key=lambda item: item[0])
-            assigned: dict[int, tuple] = {}
-            claimed_boxes: list[np.ndarray] = []
-            for _dist, pi, d, b in candidates:
-                if pi in assigned:
+                    if dist < best_d:
+                        best, best_d = (d, b), dist
+                if best is None or best_d > max_d:
                     continue
-                if any(iou(b, cb) >= 0.40 for cb in claimed_boxes):
-                    continue
-                assigned[pi] = (d, b)
-                claimed_boxes.append(b)
-
-            for pi, (d, b) in assigned.items():
-                tid, box, fbox, anchor, norm_h, head_visible, x0, y0, _view, corrected, stats = prepared[pi]
+                d, b = best
                 lmk = d.landmarks + np.array([x0, y0])
                 if float(np.linalg.norm(lmk[1] - lmk[0])) < min_iod_skip:
                     continue

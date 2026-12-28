@@ -203,13 +203,9 @@ def dedup_tracks(
                 or ((not both_high_q) and f_sim >= face_sim_low_q)
                 or ((not both_high_q) and f_sim >= face_sim_auto and b_sim is not None and b_sim >= 0.72)
             )
-            # Clothing alone must not auto-merge two tracks lacking a corroborating face match.
-            strong_body = (
-                (b_sim is not None)
-                and (b_sim >= body_sim_auto)
-                and (f_sim is not None and f_sim >= face_sim_min)
+            strong_body = (b_sim is not None) and (b_sim >= body_sim_auto) and (
+                f_sim is None or f_sim >= face_sim_min
             )
-            clothing_only_match = (b_sim is not None) and (b_sim >= body_sim_auto) and (f_sim is None)
             same_spot = (
                 gap_s <= 10.0
                 and spot_iou >= 0.45
@@ -219,9 +215,6 @@ def dedup_tracks(
             if strong_face or strong_body or same_spot:
                 rank = (f_sim if f_sim is not None else 0.0) + 0.5 * (b_sim if b_sim is not None else 0.0) + 0.3 * spot_iou
                 pairs.append((rank, i, j, f_sim, b_sim, strong_face))
-            elif clothing_only_match:
-                possible_dups[i].append({"track_no": tj, "body_sim": round(b_sim, 3), "reason": "clothing_only"})
-                possible_dups[j].append({"track_no": ti, "body_sim": round(b_sim, 3), "reason": "clothing_only"})
             elif f_sim is not None and f_sim >= possible_dup_sim:
                 possible_dups[i].append({"track_no": tj, "face_sim": round(f_sim, 3)})
                 possible_dups[j].append({"track_no": ti, "face_sim": round(f_sim, 3)})

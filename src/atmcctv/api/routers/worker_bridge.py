@@ -16,9 +16,7 @@ import io
 import json
 import logging
 import os
-import tempfile
 import zipfile
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +38,6 @@ log = logging.getLogger("atmcctv.worker_bridge")
 router = APIRouter(tags=["worker-bridge"])
 
 SUPPORTED_REMOTE_TYPES = ("coarse", "index", "video_face_search")
-STALE_REMOTE_S = 180  # auto-requeue remote jobs silent for >3 min
 
 
 def _verify_worker(authorization: str | None = Header(default=None)) -> None:
@@ -87,21 +84,6 @@ def worker_health() -> dict[str, Any]:
 def claim_job(response: Response) -> dict[str, Any] | None:
     """Claim the next runnable GPU job for the remote Colab worker."""
     with write_session() as s:
-        cutoff = now() - timedelta(seconds=STALE_REMOTE_S)
-        stale = s.exec(
-            select(Job).where(
-                Job.status == "running",
-                Job.type.in_(SUPPORTED_REMOTE_TYPES),
-                Job.heartbeat_at.is_(None) | (Job.heartbeat_at < cutoff),
-            )
-        ).all()
-        for sj in stale:
-            sj.status = "queued"
-            sj.message = "re-queued after remote worker timeout"
-            s.add(sj)
-        if stale:
-            s.flush()
-
         placeholders = ",".join(f"'{t}'" for t in SUPPORTED_REMOTE_TYPES)
         q = text(
             "SELECT id FROM job WHERE status='queued' "
@@ -379,7 +361,7 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
                 selected=True,
                 purpose="gallery",
                 detview_corrected=bool(fe.get("detview_corrected", False)),
-                embedding=vec.tobytes() if (vec is not None and bool(fe.get("searchable", False))) else None,
+                embedding=vec.tobytes() if vec is not None else None,
             )
             s.add(fr)
             s.flush()
@@ -399,7 +381,7 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
                 setattr(fr, f"{kind}_path", paths.rel(out_p))
                 setattr(fr, f"{kind}_sha256", _sha256_bytes(raw))
 
-            if vec is not None and fr.searchable:
+            if vec is not None:
                 face_vecs_to_add[fr.id] = vec
                 f2t[fr.id] = track.id
                 stored_face_ids.append(fr.id)
@@ -407,7 +389,7 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
             n_faces += 1
 
         t_key = te.get("template_key")
-        if embs is not None and t_key and t_key in embs and stored_face_ids:
+        if embs is not None and t_key and t_key in embs:
             tv = embs[t_key].astype(np.float32)
             s.add(
                 Template(
@@ -609,47 +591,34 @@ def _ingest_video_face_search_bundle(s, job: Job, zf: zipfile.ZipFile, manifest:
 
 @router.post("/jobs/{job_id}/complete", dependencies=[Depends(_verify_worker)])
 async def complete_job(job_id: int, bundle: UploadFile = File(...)) -> dict[str, Any]:
-    """Stream a ZIP result bundle from Colab to disk and ingest it idempotently."""
-    tmp_path: Path | None = None
+    """Ingest a ZIP result bundle from Colab into local data/, SQLite, and Milvus Lite."""
+    raw = await bundle.read()
     try:
-        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-            while chunk := await bundle.read(1 << 20):
-                tmp.write(chunk)
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile as e:
+        raise HTTPException(status_code=400, detail=f"Invalid result ZIP: {e}") from e
 
-        try:
-            zf = zipfile.ZipFile(tmp_path)
-        except zipfile.BadZipFile as e:
-            raise HTTPException(status_code=400, detail=f"Invalid result ZIP: {e}") from e
+    with zf:
+        if "manifest.json" not in zf.namelist():
+            raise HTTPException(status_code=400, detail="Bundle missing manifest.json")
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
 
-        with zf:
-            if "manifest.json" not in zf.namelist():
-                raise HTTPException(status_code=400, detail="Bundle missing manifest.json")
-            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-
-            with write_session() as s:
-                job = s.get(Job, job_id)
-                if not job:
-                    raise HTTPException(status_code=404, detail="Job not found")
-                if job.status == "done":
-                    return {"ok": True, "duplicate": True, "result": job.result_json}
-                if job.status != "running":
-                    raise HTTPException(status_code=409, detail=f"Job {job_id} is {job.status}, expected running")
-                if job.type == "coarse":
-                    result = _ingest_coarse_bundle(s, job, zf, manifest)
-                elif job.type == "index":
-                    result = _ingest_index_bundle(s, job, zf, manifest)
-                elif job.type == "video_face_search":
-                    result = _ingest_video_face_search_bundle(s, job, zf, manifest)
-                else:
-                    raise HTTPException(status_code=400, detail=f"Unsupported bundle job type: {job.type}")
-                job.status = "done"
-                job.progress = 1.0
-                job.message = "completed on remote Colab GPU"
-                job.result_json = result
-                job.finished_at = now()
-                s.add(job)
-        return {"ok": True, "result": result}
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+        with write_session() as s:
+            job = s.get(Job, job_id)
+            if not job:
+                raise HTTPException(status_code=404, detail="Job not found")
+            if job.type == "coarse":
+                result = _ingest_coarse_bundle(s, job, zf, manifest)
+            elif job.type == "index":
+                result = _ingest_index_bundle(s, job, zf, manifest)
+            elif job.type == "video_face_search":
+                result = _ingest_video_face_search_bundle(s, job, zf, manifest)
+            else:
+                raise HTTPException(status_code=400, detail=f"Unsupported bundle job type: {job.type}")
+            job.status = "done"
+            job.progress = 1.0
+            job.message = "completed on remote Colab GPU"
+            job.result_json = result
+            job.finished_at = now()
+            s.add(job)
+    return {"ok": True, "result": result}
