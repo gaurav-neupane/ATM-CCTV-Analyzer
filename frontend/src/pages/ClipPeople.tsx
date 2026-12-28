@@ -19,6 +19,7 @@ export default function ClipPeople() {
   const { caseId = "", clipId = "" } = useParams();
   const [matchPerson, setMatchPerson] = useState<DetectedPerson | null>(null);
   const [previewFace, setPreviewFace] = useState<{ person: DetectedPerson; face: PersonFace } | null>(null);
+  const [previewPerson, setPreviewPerson] = useState<{ person: DetectedPerson; kind: "head" | "body" } | null>(null);
   const [includeOutside, setIncludeOutside] = useState(false);
 
   const q = useQuery({
@@ -104,11 +105,25 @@ export default function ClipPeople() {
                 </div>
 
                 <div className="flex gap-3">
-                  <div className="h-32 w-28 shrink-0 overflow-hidden rounded-control border border-line bg-black">
+                  <button
+                    type="button"
+                    disabled={!hasFace && !person.head_url && !person.body_url}
+                    onClick={() => {
+                      if (hasFace) {
+                        setPreviewFace({ person, face: topFace });
+                      } else if (person.head_url) {
+                        setPreviewPerson({ person, kind: "head" });
+                      } else if (person.body_url) {
+                        setPreviewPerson({ person, kind: "body" });
+                      }
+                    }}
+                    className="h-32 w-28 shrink-0 overflow-hidden rounded-control border border-line bg-black enabled:cursor-pointer enabled:hover:border-accent"
+                    title="Click to view full frame & crop details"
+                  >
                     {hasFace ? (
                       <AuthImg
                         path={topFace.crop_url}
-                        className="h-full w-full cursor-pointer object-cover"
+                        className="h-full w-full object-cover"
                         alt={`Person ${idx + 1} best face`}
                       />
                     ) : person.head_url ? (
@@ -128,7 +143,7 @@ export default function ClipPeople() {
                         No image saved
                       </div>
                     )}
-                  </div>
+                  </button>
                   <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 text-xs">
                     <div className="space-y-1">
                       {hasFace ? (
@@ -149,7 +164,7 @@ export default function ClipPeople() {
                         </div>
                       )}
                     </div>
-                    <div>
+                    <div className="flex flex-wrap gap-1.5">
                       <Button
                         size="sm"
                         disabled={!canMatch}
@@ -164,6 +179,17 @@ export default function ClipPeople() {
                       >
                         Run Face Match
                       </Button>
+                      {!hasFace && (person.head_frame_url || person.body_frame_url || person.frame_url) && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() =>
+                            setPreviewPerson({ person, kind: person.head_url ? "head" : "body" })
+                          }
+                        >
+                          Full Frame
+                        </Button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -184,6 +210,37 @@ export default function ClipPeople() {
                         </span>
                       </button>
                     ))}
+                  </div>
+                )}
+
+                {faces.length === 0 && (person.head_url || person.body_url) && (
+                  <div className="flex gap-2 overflow-x-auto pt-1">
+                    {person.head_url && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewPerson({ person, kind: "head" })}
+                        className="group relative h-16 w-16 shrink-0 overflow-hidden rounded-control border border-line bg-black hover:border-accent"
+                        title="View head crop & boxed full frame"
+                      >
+                        <AuthImg path={person.head_url} className="h-full w-full object-cover" />
+                        <span className="absolute bottom-0 right-0 rounded-tl bg-black/75 px-1 text-[10px] font-medium text-white">
+                          Head
+                        </span>
+                      </button>
+                    )}
+                    {person.body_url && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewPerson({ person, kind: "body" })}
+                        className="group relative h-16 w-16 shrink-0 overflow-hidden rounded-control border border-line bg-black hover:border-accent"
+                        title="View body crop & boxed full frame"
+                      >
+                        <AuthImg path={person.body_url} className="h-full w-full object-cover" />
+                        <span className="absolute bottom-0 right-0 rounded-tl bg-black/75 px-1 text-[10px] font-medium text-white">
+                          Body
+                        </span>
+                      </button>
+                    )}
                   </div>
                 )}
               </Card>
@@ -215,6 +272,63 @@ export default function ClipPeople() {
             <FlagChips flags={previewFace.face.flags} />
           </div>
         )}
+      </Drawer>
+
+      <Drawer
+        open={!!previewPerson}
+        onClose={() => setPreviewPerson(null)}
+        title={
+          previewPerson
+            ? `Track ${previewPerson.person.track_no} · ${previewPerson.kind === "head" ? "Head crop" : "Body crop"}${
+                previewPerson.person.frame_pts != null ? ` · ${fmtTime(previewPerson.person.frame_pts)}` : ""
+              }`
+            : "Detected Person"
+        }
+      >
+        {previewPerson && (() => {
+          const p = previewPerson.person;
+          const fullFrame =
+            previewPerson.kind === "head"
+              ? p.head_frame_url || p.body_frame_url || p.frame_url
+              : p.body_frame_url || p.head_frame_url || p.frame_url;
+          return (
+            <div className="space-y-4">
+              {fullFrame ? (
+                <div className="overflow-hidden rounded-control border border-line bg-black">
+                  <AuthImg path={fullFrame} className="w-full object-contain" />
+                </div>
+              ) : (
+                <div className="rounded-control border border-line bg-raised/40 p-3 text-xs text-muted">
+                  Full frame not saved for this older indexed track. Re-index this video to generate the boxed full frame.
+                </div>
+              )}
+              <div className="flex flex-wrap gap-4">
+                {p.head_url && (
+                  <div className="space-y-1 text-center text-xs text-muted">
+                    <AuthImg path={p.head_url} className="max-h-48 rounded-control border border-line bg-black" />
+                    <div>Head crop</div>
+                  </div>
+                )}
+                {p.body_url && (
+                  <div className="space-y-1 text-center text-xs text-muted">
+                    <AuthImg path={p.body_url} className="max-h-48 rounded-control border border-line bg-black" />
+                    <div>Body crop</div>
+                  </div>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {p.outside_zone && <Badge tone="red">Outside ATM</Badge>}
+                {!p.outside_zone && <Badge tone="amber">Fallback crop</Badge>}
+                {p.inside_atm_score != null && (
+                  <span className="text-xs text-muted">Inside-ATM score: {p.inside_atm_score.toFixed(2)}</span>
+                )}
+              </div>
+              {(p.outside_reason || p.note) && (
+                <p className="text-xs text-muted">{p.outside_reason || p.note}</p>
+              )}
+            </div>
+          );
+        })()}
       </Drawer>
 
       <FaceMatchDrawer person={matchPerson} onClose={() => setMatchPerson(null)} />

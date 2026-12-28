@@ -36,7 +36,11 @@ export interface DetectedPerson {
   inside_atm_score?: number | null;
   possible_duplicates?: { track_no: number; face_sim: number }[];
   body_url: string | null;
+  body_frame_url?: string | null;
   head_url?: string | null;
+  head_frame_url?: string | null;
+  frame_url?: string | null;
+  frame_pts?: number | null;
   merged_from: number[];
   note: string | null;
   faces: PersonFace[];

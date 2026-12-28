@@ -317,6 +317,15 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
                 bp = bdir / "body.jpg"
                 bp.write_bytes(zf.read(safe_b))
                 stats["body_path"] = paths.rel(bp)
+        body_frame_arc = te.get("body_frame_file")
+        if body_frame_arc:
+            safe_bf = _safe_rel(body_frame_arc)
+            if safe_bf in zf.namelist():
+                bdir = paths.clip_dir(clip.case_id, clip.id) / "tracks" / str(track.track_no)
+                bdir.mkdir(parents=True, exist_ok=True)
+                bfp = bdir / "body_frame.jpg"
+                bfp.write_bytes(zf.read(safe_bf))
+                stats["body_frame_path"] = paths.rel(bfp)
         head_arc = te.get("head_file")
         if head_arc:
             safe_h = _safe_rel(head_arc)
@@ -326,6 +335,17 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
                 hp = bdir / "head.jpg"
                 hp.write_bytes(zf.read(safe_h))
                 stats["head_path"] = paths.rel(hp)
+        head_frame_arc = te.get("head_frame_file")
+        if head_frame_arc:
+            safe_hf = _safe_rel(head_frame_arc)
+            if safe_hf in zf.namelist():
+                bdir = paths.clip_dir(clip.case_id, clip.id) / "tracks" / str(track.track_no)
+                bdir.mkdir(parents=True, exist_ok=True)
+                hfp = bdir / "head_frame.jpg"
+                hfp.write_bytes(zf.read(safe_hf))
+                stats["head_frame_path"] = paths.rel(hfp)
+        if te.get("frame_pts") is not None:
+            stats["frame_pts"] = float(te["frame_pts"])
         track.stats_json = stats
 
         # Clean previous faces / template for this track.

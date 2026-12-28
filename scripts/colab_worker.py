@@ -217,17 +217,42 @@ class RemoteWorker:
         return zip_path
 
     @staticmethod
-    def _extract_head_crop(src: FrameSource, track) -> np.ndarray | None:
-        """Fallback head/upper-body crop so even tiny/profile faces always return an image."""
+    def _draw_bbox_frame(
+        frame: np.ndarray,
+        box: tuple[int, int, int, int],
+        label: str = "",
+        color: tuple[int, int, int] = (0, 215, 255),
+    ) -> np.ndarray:
+        """Return a copy of `frame` with a visible bounding box drawn around the cropped region."""
+        out = frame.copy()
+        H, W = out.shape[:2]
+        X0, Y0, X1, Y1 = [int(v) for v in box]
+        thickness = max(2, min(6, round(max(W, H) / 360)))
+        cv2.rectangle(out, (X0, Y0), (X1, Y1), color, thickness)
+        if label:
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            scale = max(0.45, min(0.95, W / 1600.0))
+            t_thick = max(1, thickness - 1)
+            (tw, th), baseline = cv2.getTextSize(label, font, scale, t_thick)
+            ty = max(th + baseline + 4, Y0 - 4)
+            cv2.rectangle(out, (X0, max(0, ty - th - baseline - 4)), (min(W, X0 + tw + 8), min(H, ty + 2)), color, -1)
+            cv2.putText(out, label, (X0 + 4, ty - baseline - 1), font, scale, (0, 0, 0), t_thick, cv2.LINE_AA)
+        return out
+
+    @classmethod
+    def _extract_head_crop_with_frame(
+        cls, src: FrameSource, track, label: str | None = None, color: tuple[int, int, int] = (0, 215, 255)
+    ) -> tuple[np.ndarray | None, np.ndarray | None, float | None]:
+        """Fallback head/upper-body crop plus the full frame annotated with the exact crop bbox."""
         if not track.samples:
-            return None
+            return None, None, None
         best = max(
             track.samples,
             key=lambda s: float((s.bbox[2] - s.bbox[0]) * (s.bbox[3] - s.bbox[1])) * max(0.1, float(s.conf)),
         )
         frame = src.get(best.pts)
         if frame is None:
-            return None
+            return None, None, None
         H, W = frame.shape[:2]
         x0, y0, x1, y1 = [float(v) for v in best.bbox]
         w, h = max(1.0, x1 - x0), max(1.0, y1 - y0)
@@ -244,20 +269,26 @@ class RemoteWorker:
             X1 = min(W, int(x1 + 0.30 * w))
             Y1 = min(H, int(head_y1 + 0.15 * h))
         crop = frame[Y0:Y1, X0:X1]
-        return crop.copy() if crop.size else None
+        if not crop.size:
+            return None, None, None
+        tag = label if label is not None else f"Head crop (Track {track.track_id})"
+        annotated = cls._draw_bbox_frame(frame, (X0, Y0, X1, Y1), tag, color=color)
+        return crop.copy(), annotated, float(best.pts)
 
-    @staticmethod
-    def _extract_body_crop(src: FrameSource, track) -> np.ndarray | None:
-        """Return the largest, highest-confidence person crop from a coarse track (fallback image)."""
+    @classmethod
+    def _extract_body_crop_with_frame(
+        cls, src: FrameSource, track, label: str | None = None, color: tuple[int, int, int] = (0, 215, 255)
+    ) -> tuple[np.ndarray | None, np.ndarray | None, float | None]:
+        """Return largest person crop plus the full frame annotated with the exact crop bbox."""
         if not track.samples:
-            return None
+            return None, None, None
         best = max(
             track.samples,
             key=lambda s: float((s.bbox[2] - s.bbox[0]) * (s.bbox[3] - s.bbox[1])) * max(0.1, float(s.conf)),
         )
         frame = src.get(best.pts)
         if frame is None:
-            return None
+            return None, None, None
         H, W = frame.shape[:2]
         x0, y0, x1, y1 = [float(v) for v in best.bbox]
         w, h = max(1.0, x1 - x0), max(1.0, y1 - y0)
@@ -266,7 +297,23 @@ class RemoteWorker:
         X1 = min(W, int(x1 + 0.15 * w))
         Y1 = min(H, int(y1 + 0.10 * h))
         crop = frame[Y0:Y1, X0:X1]
-        return crop.copy() if crop.size else None
+        if not crop.size:
+            return None, None, None
+        tag = label if label is not None else f"Person (Track {track.track_id})"
+        annotated = cls._draw_bbox_frame(frame, (X0, Y0, X1, Y1), tag, color=color)
+        return crop.copy(), annotated, float(best.pts)
+
+    @classmethod
+    def _extract_head_crop(cls, src: FrameSource, track) -> np.ndarray | None:
+        """Fallback head/upper-body crop so even tiny/profile faces always return an image."""
+        crop, _frame, _pts = cls._extract_head_crop_with_frame(src, track)
+        return crop
+
+    @classmethod
+    def _extract_body_crop(cls, src: FrameSource, track) -> np.ndarray | None:
+        """Return the largest, highest-confidence person crop from a coarse track (fallback image)."""
+        crop, _frame, _pts = cls._extract_body_crop_with_frame(src, track)
+        return crop
 
     @staticmethod
     def _dedup_clip_tracks(
@@ -416,27 +463,39 @@ class RemoteWorker:
         with FrameSource(video_path, rot) as src, zipfile.ZipFile(
             zip_path, "w", compression=zipfile.ZIP_DEFLATED
         ) as zf:
-            # 0) Soft-tagged outside-the-ATM tracks: save body.jpg only, skip dense/Milvus.
+            # 0) Soft-tagged outside-the-ATM tracks: save body.jpg + boxed full frame, skip dense/Milvus.
             for pt in outside:
                 zf_info = _zflag(pt.track_id)
                 body_arc = None
-                bc = self._extract_body_crop(src, pt)
+                body_frame_arc = None
+                frame_pts = None
+                bc, bf, b_pts = self._extract_body_crop_with_frame(
+                    src, pt, label=f"Outside ATM (Track {pt.track_id})", color=(60, 80, 255)
+                )
                 if bc is not None:
                     body_arc = f"body/t{pt.track_id}.jpg"
                     zf.writestr(body_arc, _encode_jpg(bc))
+                    frame_pts = b_pts
+                if bf is not None:
+                    body_frame_arc = f"body/t{pt.track_id}_frame.jpg"
+                    zf.writestr(body_frame_arc, _encode_jpg(bf))
                 segs = [{"t_start": round(float(pt.t_start), 2), "t_end": round(float(pt.t_end), 2)}]
                 track_entries.append(
                     {
                         "track_no": pt.track_id,
                         "face_visible_frac": 0.0,
                         "body_file": body_arc,
+                        "body_frame_file": body_frame_arc,
                         "head_file": None,
+                        "head_frame_file": None,
+                        "frame_pts": round(float(frame_pts), 3) if frame_pts is not None else None,
                         "outside_zone": True,
                         "outside_reason": zf_info.get("outside_reason", ""),
                         "inside_atm_score": zf_info.get("inside_atm_score", 0.0),
                         "segments": segs,
                         "stats": {
                             "segments": segs,
+                            "frame_pts": round(float(frame_pts), 3) if frame_pts is not None else None,
                             "outside_zone": True,
                             "outside_reason": zf_info.get("outside_reason", ""),
                             "inside_atm_score": zf_info.get("inside_atm_score", 0.0),
@@ -447,34 +506,54 @@ class RemoteWorker:
                     }
                 )
 
-            # 1) Small inside tracks: ALWAYS save head crop + body crop so no detected person is ever blank.
+            # 1) Small inside tracks: ALWAYS save head + body crops AND boxed full frames.
             for pt in small:
                 zf_info = _zflag(pt.track_id)
                 body_arc = None
-                bc = self._extract_body_crop(src, pt)
+                body_frame_arc = None
+                frame_pts = None
+                bc, bf, b_pts = self._extract_body_crop_with_frame(
+                    src, pt, label=f"Body crop (Track {pt.track_id})", color=(0, 215, 255)
+                )
                 if bc is not None:
                     body_arc = f"body/t{pt.track_id}.jpg"
                     zf.writestr(body_arc, _encode_jpg(bc))
+                    frame_pts = b_pts
                     bd = body_descriptor(bc)
                     if bd is not None:
                         body_descs[pt.track_id] = bd
+                if bf is not None:
+                    body_frame_arc = f"body/t{pt.track_id}_frame.jpg"
+                    zf.writestr(body_frame_arc, _encode_jpg(bf))
                 head_arc = None
-                hc = self._extract_head_crop(src, pt)
+                head_frame_arc = None
+                hc, hf, h_pts = self._extract_head_crop_with_frame(
+                    src, pt, label=f"Head crop (Track {pt.track_id})", color=(0, 215, 255)
+                )
                 if hc is not None:
                     head_arc = f"head/t{pt.track_id}.jpg"
                     zf.writestr(head_arc, _encode_jpg(hc))
+                    if frame_pts is None:
+                        frame_pts = h_pts
+                if hf is not None:
+                    head_frame_arc = f"head/t{pt.track_id}_frame.jpg"
+                    zf.writestr(head_frame_arc, _encode_jpg(hf))
                 segs = [{"t_start": round(float(pt.t_start), 2), "t_end": round(float(pt.t_end), 2)}]
                 track_entries.append(
                     {
                         "track_no": pt.track_id,
                         "face_visible_frac": 0.0,
                         "body_file": body_arc,
+                        "body_frame_file": body_frame_arc,
                         "head_file": head_arc,
+                        "head_frame_file": head_frame_arc,
+                        "frame_pts": round(float(frame_pts), 3) if frame_pts is not None else None,
                         "outside_zone": False,
                         "inside_atm_score": zf_info.get("inside_atm_score", 1.0),
                         "segments": segs,
                         "stats": {
                             "segments": segs,
+                            "frame_pts": round(float(frame_pts), 3) if frame_pts is not None else None,
                             "outside_zone": False,
                             "inside_atm_score": zf_info.get("inside_atm_score", 1.0),
                             "note": "face too small (head & body crop saved)",
@@ -527,20 +606,36 @@ class RemoteWorker:
                         seen_pts.add(round(sf.obs.pts, 3))
 
                 body_arc = None
-                bc = self._extract_body_crop(src, pt)
+                body_frame_arc = None
+                frame_pts = None
+                bc, bf, b_pts = self._extract_body_crop_with_frame(
+                    src, pt, label=f"Body crop (Track {pt.track_id})", color=(0, 215, 255)
+                )
                 if bc is not None:
                     body_arc = f"body/t{pt.track_id}.jpg"
                     zf.writestr(body_arc, _encode_jpg(bc))
+                    frame_pts = b_pts
                     bd = body_descriptor(bc)
                     if bd is not None:
                         body_descs[pt.track_id] = bd
+                if bf is not None:
+                    body_frame_arc = f"body/t{pt.track_id}_frame.jpg"
+                    zf.writestr(body_frame_arc, _encode_jpg(bf))
 
                 head_arc = None
+                head_frame_arc = None
                 if not show:
-                    hc = self._extract_head_crop(src, pt)
+                    hc, hf, h_pts = self._extract_head_crop_with_frame(
+                        src, pt, label=f"Head crop (Track {pt.track_id})", color=(0, 215, 255)
+                    )
                     if hc is not None:
                         head_arc = f"head/t{pt.track_id}.jpg"
                         zf.writestr(head_arc, _encode_jpg(hc))
+                        if frame_pts is None:
+                            frame_pts = h_pts
+                    if hf is not None:
+                        head_frame_arc = f"head/t{pt.track_id}_frame.jpg"
+                        zf.writestr(head_frame_arc, _encode_jpg(hf))
 
                 # Embed strict searchable faces when available; otherwise embed the best detected
                 # face(s) as a low-quality query fallback so "Run Face Match" stays enabled in the UI.
@@ -623,7 +718,10 @@ class RemoteWorker:
                         "track_no": pt.track_id,
                         "face_visible_frac": stats.face_visible_frac,
                         "body_file": body_arc,
+                        "body_frame_file": body_frame_arc,
                         "head_file": head_arc,
+                        "head_frame_file": head_frame_arc,
+                        "frame_pts": round(float(frame_pts), 3) if frame_pts is not None else None,
                         "outside_zone": False,
                         "inside_atm_score": zf_info.get("inside_atm_score", 1.0),
                         "ref_bbox": ref_bbox,
@@ -634,6 +732,7 @@ class RemoteWorker:
                             "faces_scored": len(scored),
                             "searchable": sum(1 for f in scored if f.q.searchable),
                             "low_quality_query": low_quality_emb,
+                            "frame_pts": round(float(frame_pts), 3) if frame_pts is not None else None,
                             "outside_zone": False,
                             "inside_atm_score": zf_info.get("inside_atm_score", 1.0),
                             "segments": segs,

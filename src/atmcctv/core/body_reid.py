@@ -294,7 +294,7 @@ def dedup_tracks(
             emb_arrays[t_key] = t_vec.astype(np.float32)
             canon["template_key"] = t_key
 
-        for field in ("body_file", "head_file"):
+        for field in ("body_file", "body_frame_file", "head_file", "head_frame_file"):
             if not canon.get(field):
                 for i in member_idxs:
                     if entries[i].get(field):

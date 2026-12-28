@@ -46,8 +46,14 @@ def _build_track_person(s: Session, tr: Track, clip: Clip) -> dict[str, Any]:
     segments = stats.get("segments") or [{"t_start": round(tr.t_start, 2), "t_end": round(tr.t_end, 2)}]
     bp = paths.absp(stats.get("body_path"))
     has_body = bool(bp and bp.exists())
+    bfp = paths.absp(stats.get("body_frame_path"))
+    has_body_frame = bool(bfp and bfp.exists())
     hp = paths.absp(stats.get("head_path"))
     has_head = bool(hp and hp.exists())
+    hfp = paths.absp(stats.get("head_frame_path"))
+    has_head_frame = bool(hfp and hfp.exists())
+    body_frame_url = f"/media/track/{tr.id}/body_frame" if has_body_frame else None
+    head_frame_url = f"/media/track/{tr.id}/head_frame" if has_head_frame else None
     return {
         "track_id": tr.id,
         "track_no": tr.track_no,
@@ -65,7 +71,11 @@ def _build_track_person(s: Session, tr: Track, clip: Clip) -> dict[str, Any]:
         "inside_atm_score": stats.get("inside_atm_score"),
         "possible_duplicates": stats.get("possible_duplicates") or [],
         "body_url": f"/media/track/{tr.id}/body" if has_body else None,
+        "body_frame_url": body_frame_url,
         "head_url": f"/media/track/{tr.id}/head" if has_head else None,
+        "head_frame_url": head_frame_url,
+        "frame_url": head_frame_url or body_frame_url,
+        "frame_pts": stats.get("frame_pts"),
         "merged_from": stats.get("merged_from") or [],
         "note": stats.get("note"),
         "faces": [_face_brief(f) for f in faces],
@@ -148,6 +158,32 @@ def track_head_image(track_id: int, u: User = Depends(media_user), s: Session = 
     p = paths.absp(hpath)
     if not p or not p.exists():
         raise HTTPException(status_code=404, detail="Head crop not available")
+    return FileResponse(str(p), media_type="image/jpeg")
+
+
+@router.get("/media/track/{track_id}/body_frame")
+def track_body_frame_image(track_id: int, u: User = Depends(media_user), s: Session = Depends(get_db)):
+    tr = s.get(Track, track_id)
+    if not tr:
+        raise HTTPException(status_code=404, detail="Track not found")
+    clip_or_404(s, u, tr.clip_id)
+    fpath = (tr.stats_json or {}).get("body_frame_path")
+    p = paths.absp(fpath)
+    if not p or not p.exists():
+        raise HTTPException(status_code=404, detail="Body full frame not available")
+    return FileResponse(str(p), media_type="image/jpeg")
+
+
+@router.get("/media/track/{track_id}/head_frame")
+def track_head_frame_image(track_id: int, u: User = Depends(media_user), s: Session = Depends(get_db)):
+    tr = s.get(Track, track_id)
+    if not tr:
+        raise HTTPException(status_code=404, detail="Track not found")
+    clip_or_404(s, u, tr.clip_id)
+    fpath = (tr.stats_json or {}).get("head_frame_path")
+    p = paths.absp(fpath)
+    if not p or not p.exists():
+        raise HTTPException(status_code=404, detail="Head full frame not available")
     return FileResponse(str(p), media_type="image/jpeg")
 
 
