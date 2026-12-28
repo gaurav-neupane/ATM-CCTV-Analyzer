@@ -228,7 +228,7 @@ def score_track_inside_atm(
 
         score = 0.40 * closer_atm_frac + 0.35 * prox_score + 0.25 * dwell_score + (0.15 if moved_toward_atm else 0.0)
         score = max(0.0, min(1.0, score - speed_penalty - door_penalty))
-        ok = score >= thr or (track.source == "face" and max_iod >= 25.0)
+        ok = score >= thr
         reason = (
             f"dual-anchor score={score:.2f} (atm_side={closer_atm_frac:.0%}, door_hold={in_door_frac:.0%})"
             if not ok
@@ -248,7 +248,7 @@ def score_track_inside_atm(
         speed_penalty = 0.30 if (dur < min_dwell_s and horiz_speed > max_passby_speed) else 0.0
 
         score = max(0.0, min(1.0, 0.50 * prox_score + 0.30 * dwell_score + 0.20 * size_score - speed_penalty))
-        ok = score >= thr or (track.source == "face" and max_iod >= 25.0)
+        ok = score >= thr
         reason = f"outside ATM proximity (score={score:.2f}, d={min_d:.2f})" if not ok else f"near ATM (score={score:.2f})"
         return ok, round(score, 4), reason, "atm_proximity"
 
@@ -256,7 +256,8 @@ def score_track_inside_atm(
     key = "min_person_h_frac_lobby" if cam == "lobby" else "min_person_h_frac_fascia"
     min_h_frac = float(coarse_cfg.get(key, 0.15 if cam == "lobby" else 0.22))
     if track.source == "face":
-        return True, 1.0, "direct face track", "fascia_fallback"
+        # Without body/floor geometry, retain the track as uncertain instead of asserting inside.
+        return True, 0.5, "direct face track (room geometry unavailable -> uncertain)", "fascia_fallback"
 
     size_score = min(1.0, max_h / max(0.05, min_h_frac * 1.6))
     iod_score = min(1.0, max_iod / 28.0) if max_iod > 0 else 0.0
