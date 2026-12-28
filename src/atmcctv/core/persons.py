@@ -239,7 +239,7 @@ def coarse_pass(
     model = registry.person_pose()
     fps = float(cfg.coarse.sample_fps)
     H, W = src.height, src.width
-    fascia = camera_type == "fascia"
+    fascia = camera_type == "fascia" or bool(cfg.coarse.get("face_in_lobby", True))
     two_stage = bool(cfg.coarse.get("two_stage", True))
     bsz = max(1, int(cfg.coarse.get("batch", 16)))
     extras: dict = {"tamper": [], "ghosts": []}
@@ -425,6 +425,11 @@ def coarse_pass(
     kept, n_ghost = [], 0
     for t in person_tracks:
         if t.source != "person":
+            # Also reject static standalone face tracks (road patches, wall posters, glare fixtures).
+            f_boxes = np.stack([s.bbox for s in t.samples])
+            if len(f_boxes) >= 3 and t.duration >= 4.0 and float(f_boxes.std(axis=0).max()) < 0.002 * H:
+                n_ghost += 1
+                continue
             kept.append(t)
             continue
         cands = body.for_uids({raw_uid[id(s)] for s in t.samples if id(s) in raw_uid})
@@ -463,6 +468,7 @@ def _link_faces(persons: list[PersonTrack], faces: list[PersonTrack]) -> list[Pe
     out = list(persons)
     for ft in faces:
         votes: dict[int, int] = {}
+        lower_body_hits = 0
         shared = 0
         for fs in ft.samples:
             cands = by_pts.get(round(fs.pts, 3), [])
@@ -473,7 +479,10 @@ def _link_faces(persons: list[PersonTrack], faces: list[PersonTrack]) -> list[Pe
             for p, s in cands:
                 b = s.bbox
                 if b[0] <= cx <= b[2] and b[1] <= cy <= b[3]:
-                    votes[p.track_id] = votes.get(p.track_id, 0) + 1
+                    if cy > b[1] + 0.55 * (b[3] - b[1]):
+                        lower_body_hits += 1
+                    else:
+                        votes[p.track_id] = votes.get(p.track_id, 0) + 1
         best = max(votes.items(), key=lambda kv: kv[1]) if votes else None
         if best and shared and best[1] / shared >= 0.5:
             p = next(pp for pp in persons if pp.track_id == best[0])
@@ -482,6 +491,9 @@ def _link_faces(persons: list[PersonTrack], faces: list[PersonTrack]) -> list[Pe
                 fs = fmap.get(round(s.pts, 3))
                 if fs is not None:
                     s.face_bbox, s.face_iod = fs.face_bbox, fs.face_iod
+        elif shared and lower_body_hits / shared >= 0.5:
+            # Drop standalone SCRFD false positives sitting on legs, knees, or waist-level hands.
+            continue
         else:
             out.append(ft)
     return out

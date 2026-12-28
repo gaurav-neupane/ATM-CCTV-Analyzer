@@ -109,6 +109,56 @@ def align(frame: np.ndarray, lmk5: np.ndarray) -> np.ndarray:
     return aligned
 
 
+def is_valid_face_geometry(bbox: np.ndarray, lmk5: np.ndarray) -> bool:
+    """Fast anatomical sanity check on 5-point SCRFD landmarks to reject legs, hands, road patches & glare."""
+    x0, y0, x1, y1 = [float(v) for v in bbox[:4]]
+    w, h = x1 - x0, y1 - y0
+    if w <= 1.0 or h <= 1.0:
+        return False
+    ar = w / h
+    if not (0.50 <= ar <= 1.70):
+        return False
+    pts = np.asarray(lmk5, np.float64)
+    if pts.shape != (5, 2) or not np.isfinite(pts).all():
+        return False
+    le, re, nose, lm, rm = pts
+    eye_vec = re - le
+    iod = float(np.linalg.norm(eye_vec))
+    if iod < 4.0:
+        return False
+    # Rotate landmarks so the eye line is horizontal (handles tilted/rolled heads cleanly).
+    angle = float(np.arctan2(eye_vec[1], eye_vec[0]))
+    if abs(angle) > np.deg2rad(65.0):
+        return False
+    c, s = float(np.cos(-angle)), float(np.sin(-angle))
+    rot = np.array([[c, -s], [s, c]], np.float64)
+    rp = (pts - le) @ rot.T
+    r_le, r_re, r_nose, r_lm, r_rm = rp
+    eye_y = 0.5 * (r_le[1] + r_re[1])
+    mouth_y = 0.5 * (r_lm[1] + r_rm[1])
+    # In a valid face (roll-normalised): left eye left of right eye, eyes above nose, nose above mouth.
+    if r_re[0] <= r_le[0]:
+        return False
+    if not (eye_y < r_nose[1] < mouth_y):
+        return False
+    mouth_w = float(np.linalg.norm(rm - lm))
+    eye_to_mouth = mouth_y - eye_y
+    if not (0.35 <= mouth_w / iod <= 2.00):
+        return False
+    if not (0.45 <= eye_to_mouth / iod <= 2.50):
+        return False
+    return True
+
+
+def _below_shoulder_line(cy: float, box: np.ndarray, kpts: np.ndarray) -> bool:
+    """Return True when a candidate face center sits clearly below the person's shoulder line."""
+    bh = max(1.0, float(box[3] - box[1]))
+    sh_ys = [float(kpts[i, 1]) for i in (5, 6) if len(kpts) > i and float(kpts[i, 2]) >= 0.3]
+    if sh_ys:
+        return cy > (max(sh_ys) + 0.15 * bh)
+    return cy > (float(box[1]) + 0.55 * bh)
+
+
 def _region_and_anchor(box, kpts, fbox, source: str, mode: str, W: int, H: int, cfg):
     bh = max(1.0, float(box[3] - box[1]))
     if source == "face":
@@ -206,19 +256,25 @@ def dense_pass(
     next_fid = {tid: 0 for tid in spans}
     max_d = float(cfg.dense.max_anchor_dist)
     min_iod_skip = float(cfg.dense.get("min_iod_skip", 8.0))
+    main_face_conf = float(cfg.dense.face_conf)
+    fallback_face_conf = float(cfg.dense.get("fallback_face_conf", min(main_face_conf, 0.35)))
     dense_sz = int(cfg.dense.get("face_input_size", 320))
     fdet_lock = getattr(registry, "_lock", None)
     fdet_size = None
-    if dense_sz > 0 and hasattr(fdet, "input_size"):
-        if fdet_lock is not None:
-            fdet_lock.acquire()
-        try:
+    fdet_conf = None
+    if fdet_lock is not None:
+        fdet_lock.acquire()
+    try:
+        if dense_sz > 0 and hasattr(fdet, "input_size"):
             fdet_size = fdet.input_size
             fdet.input_size = (dense_sz, dense_sz)
-        except Exception:
-            if fdet_lock is not None:
-                fdet_lock.release()
-            raise
+        if hasattr(fdet, "confidence_threshold"):
+            fdet_conf = fdet.confidence_threshold
+            fdet.confidence_threshold = min(main_face_conf, fallback_face_conf)
+    except Exception:
+        if fdet_lock is not None:
+            fdet_lock.release()
+        raise
     total = max(1, int(sum(max(0.0, b - a) for a, b in windows) * src.fps / step))
     n_threads = max(1, int(cfg.coarse.get("face_threads", 2)))
     pool = ThreadPoolExecutor(max_workers=n_threads, thread_name_prefix="dense-faces") if len(spans) > 1 else None
@@ -245,35 +301,56 @@ def dense_pass(
                 if x1 - x0 < 16 or y1 - y0 < 16:
                     continue
                 view, corrected = detview(frame[y0:y1, x0:x1], cfg)
-                prepared.append((tid, box, fbox, anchor, norm_h, head_visible, x0, y0, view, corrected, stats))
+                prepared.append((tid, box, kpts, fbox, anchor, norm_h, head_visible, x0, y0, view, corrected, stats))
             if not prepared:
                 if progress and n % 10 == 0:
                     progress(min(0.99, n / total), f"dense pass {n}/{total} frames")
                 continue
             det_lists = (
-                list(pool.map(lambda p: fdet.detect(p[8]), prepared))
+                list(pool.map(lambda p: fdet.detect(p[9]), prepared))
                 if (pool and len(prepared) > 1)
-                else [fdet.detect(p[8]) for p in prepared]
+                else [fdet.detect(p[9]) for p in prepared]
             )
-            for (tid, box, fbox, anchor, norm_h, head_visible, x0, y0, _view, corrected, stats), dets in zip(
-                prepared, det_lists
+            # Global greedy 1:1 face-to-track assignment so two overlapping tracks
+            # cannot claim the exact same face detection in one frame.
+            candidates = []
+            for pi, ((tid, box, kpts, fbox, anchor, norm_h, head_visible, x0, y0, _view, corrected, stats), dets) in enumerate(
+                zip(prepared, det_lists)
             ):
                 if not dets:
                     continue
                 ebox = _expand(box, 1.2) if sources[tid] == "person" else _expand(fbox, 3.0)
-                best, best_d = None, 1e9
                 for d in dets:
                     b = d.bbox[:4] + np.array([x0, y0, x0, y0])
+                    lmk = d.landmarks + np.array([x0, y0])
                     cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
                     if not (ebox[0] <= cx <= ebox[2] and ebox[1] <= cy <= ebox[3]):
                         continue
+                    if sources[tid] == "person" and _below_shoulder_line(float(cy), box, kpts):
+                        continue
+                    if not is_valid_face_geometry(b, lmk):
+                        continue
                     dist = float(np.hypot(cx - anchor[0], cy - anchor[1]) / norm_h)
-                    if dist < best_d:
-                        best, best_d = (d, b), dist
-                if best is None or best_d > max_d:
+                    conf = float(d.confidence)
+                    # Require main confidence normally; allow fallback confidence only tightly at head anchor.
+                    if conf < main_face_conf and not (conf >= fallback_face_conf and dist <= 0.25):
+                        continue
+                    if dist <= max_d:
+                        candidates.append((dist, -conf, pi, d, b, lmk))
+
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            assigned: dict[int, tuple] = {}
+            claimed_boxes: list[np.ndarray] = []
+            for _dist, _neg_c, pi, d, b, lmk in candidates:
+                if pi in assigned:
                     continue
-                d, b = best
-                lmk = d.landmarks + np.array([x0, y0])
+                if any(iou(b, cb) >= 0.40 for cb in claimed_boxes):
+                    continue
+                assigned[pi] = (d, b, lmk)
+                claimed_boxes.append(b)
+
+            for pi, (d, b, lmk) in assigned.items():
+                tid, box, _kpts, fbox, anchor, norm_h, head_visible, x0, y0, _view, corrected, stats = prepared[pi]
                 if float(np.linalg.norm(lmk[1] - lmk[0])) < min_iod_skip:
                     continue
                 # face-level IoU identity for temporal consistency
@@ -311,12 +388,14 @@ def dense_pass(
     finally:
         if pool:
             pool.shutdown(wait=True)
-        if fdet_size is not None:
-            try:
+        try:
+            if fdet_size is not None:
                 fdet.input_size = fdet_size
-            finally:
-                if fdet_lock is not None:
-                    fdet_lock.release()
+            if fdet_conf is not None:
+                fdet.confidence_threshold = fdet_conf
+        finally:
+            if fdet_lock is not None:
+                fdet_lock.release()
 
     for tid, (obs, stats) in out.items():
         ids = face_ids[tid]

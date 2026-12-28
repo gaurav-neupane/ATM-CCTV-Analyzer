@@ -13,7 +13,7 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
-ALL_FLAGS = ["FULL_COVER", "PARTIAL_FACE", "EXTREME_POSE", "LOW_RES", "MOTION_BLUR", "LOW_LIGHT", "BACKLIT", "ENHANCED"]
+ALL_FLAGS = ["FULL_COVER", "PARTIAL_FACE", "EXTREME_POSE", "LOW_RES", "MOTION_BLUR", "LOW_LIGHT", "BACKLIT", "ENHANCED", "NON_FACE"]
 
 FLAG_HELP = {
     "FULL_COVER": "Face covered except the eyes (e.g. niqab); not used for search",
@@ -24,6 +24,7 @@ FLAG_HELP = {
     "LOW_LIGHT": "Dark face",
     "BACKLIT": "Backlit: dark face against a bright background",
     "ENHANCED": "Enhanced image, not original pixels",
+    "NON_FACE": "Semantic face features missing (possible non-face object); not used for search",
     # legacy flags on faces processed before the appearance stage replaced the face accessory checks
     "MASK": "Face mask or lower face covered (legacy)",
     "SUNGLASSES": "Sunglasses (legacy)",
@@ -42,6 +43,8 @@ def basic_flags(raw: dict, pm: dict, obs, cfg) -> list[str]:
     reliable = not pm.get("parse_unreliable", False)
     eyes_parsed = reliable and pm.get("eyes_frac", 0.0) > 0.003
     lower_hidden = reliable and pm.get("lower_face_frac", 1.0) < 0.02
+    if pm.get("non_face", False):
+        f.append("NON_FACE")
     if eyes_parsed and lower_hidden and pm.get("cover_frac", 0.0) > 0.6:
         f.append("FULL_COVER")
     if obs.touches_edge or obs.head_out_of_frame:

@@ -48,13 +48,14 @@ det:
 coarse:
   sample_fps: 5
   person_conf: 0.30
-  lost_s: 8
-  min_track_s: 1.0
+  lost_s: 3.5                # tightened from 8 s to prevent track ID recycling on ATM turnovers
+  min_track_s: 0.6           # keep brief peeks/entries while still dropping single-frame noise
   merge_gap_s: 2.0
   imgsz: 640
   batch: 16                # pose frames per GPU batch in the tracked pass (BoT-SORT still runs frame by frame)
   ghost_filter: true       # ignore person boxes that never move (people printed on wall posters)
-  face_track_conf: 0.45
+  face_track_conf: 0.55    # tightened to suppress road/lighting/hand false positives in coarse pass
+  face_in_lobby: true      # also run coarse SCRFD on lobby views to catch occluded head/face-only visits
   face_threads: 2          # worker threads for concurrent SCRFD calls
   min_person_h_frac_fascia: 0.22  # ignore tiny distant passersby outside ATM when no atm_zone ROI is drawn
   min_person_h_frac_lobby: 0.15
@@ -116,11 +117,12 @@ scene:
 
 dense:
   pad_s: 2.0
-  upper_body_frac: 0.45
-  margin: 0.15
-  face_conf: 0.38            # balanced threshold to keep dim/angled faces while dropping edge/shoe artifacts
+  upper_body_frac: 0.55      # generous upper-body ROI to catch sudden head turns & leaning
+  margin: 0.25
+  face_conf: 0.50            # stricter base threshold to suppress legs, hands, road patches & glare
+  fallback_face_conf: 0.35   # allowed only tightly at the head-keypoint anchor with valid 5-lmk geometry
   face_input_size: 480       # balanced SCRFD crop size for both fascia and lobby footage
-  min_iod_skip: 6.0          # drop microscopic <6 px eye-distance noise before alignment
+  min_iod_skip: 8.0          # drop microscopic <8 px eye-distance noise before alignment
   min_display_score: 25.0    # drop false-positive face crops below this quality score (fallback to head/body crop)
   max_display_caps: 2        # drop face crops hitting 3+ hard caps (e.g. tiny + edge + head out + <35% visible)
   max_anchor_dist: 0.35
@@ -128,12 +130,13 @@ dense:
   hold_s: 0.4
 
 dedup:
-  face_sim: 0.45             # auto-merge same person within ONE video (Grade A/B pair, no clothing conflict)
-  face_sim_low_q: 0.62       # stricter threshold when both faces are Grade C / low-res
-  face_sim_min: 0.25         # minimum face sim required alongside strong clothing/body match
-  body_sim: 0.75             # intra-video clothing HSV cosine similarity (handles backlit white shirts; clip-only)
-  body_conflict_sim: 0.58    # hard veto: never auto-merge tracks with clearly different clothing (e.g. white vs red)
-  possible_dup_sim: 0.32     # borderline range flagged in UI as possible duplicate
+  face_sim: 0.48             # auto-merge same person within ONE video (Grade A/B pair, no clothing conflict)
+  face_sim_low_q: 0.65       # stricter threshold when either face is Grade C / low-res
+  face_sim_min: 0.30         # minimum face sim required alongside strong clothing/body match
+  body_sim: 0.78             # intra-video clothing HSV cosine similarity (never auto-merges without face sim)
+  body_conflict_sim: 0.65    # hard veto: never auto-merge tracks with clearly different clothing
+  face_override_sim: 0.68    # Grade A/B face sim needed to override a clothing-conflict veto
+  possible_dup_sim: 0.35     # borderline range flagged in UI as possible duplicate
   max_overlap_s: 1.0         # hard guard: never merge tracks coexisting longer than this
 
 quality:
@@ -156,6 +159,10 @@ search:
   gallery_frame_step: 1      # check every frame so the sharpest pause frame is not skipped
   faces_per_track: 5
   min_visible_frac: 0.35
+  min_match_iod: 20.0        # strict Tier-1 eligibility: blur/tiny faces stay PERSON_NO_FACE (not matchable)
+  max_match_yaw: 40.0
+  max_match_pitch: 30.0
+  min_match_visible_frac: 0.45
   bands: {strong: null, possible: null, weak: null}   # set by calibrate.py; defaults applied in code when null
 
 recon:                              # multi-view frontal face reconstruction (docs/face_reconstruction.md)

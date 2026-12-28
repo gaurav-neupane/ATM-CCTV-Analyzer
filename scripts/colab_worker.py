@@ -584,17 +584,42 @@ class RemoteWorker:
                 # Larger time-stratified pool so sharp frontal moments are never starved.
                 obs = prefilter(obs, max(180, 30 * max_show))
                 scored = score_faces(obs, self.registry, self.cfg) if obs else []
-                # False-positive guard: drop microscopic/edge artifacts (e.g. 14x15 px slivers hitting 3+ caps)
+                # False-positive guard: drop NON_FACE (legs/hands/road/glare) and microscopic/edge artifacts
                 # so they never appear as fake faces or pollute query embeddings.
                 min_disp_score = float(self.cfg.dense.get("min_display_score", 25.0))
                 max_disp_caps = int(self.cfg.dense.get("max_display_caps", 2))
                 valid_scored = [
                     sf
                     for sf in scored
-                    if float(sf.q.total) >= min_disp_score and len(sf.q.caps) <= max_disp_caps
+                    if "NON_FACE" not in sf.q.flags
+                    and float(sf.q.total) >= min_disp_score
+                    and len(sf.q.caps) <= max_disp_caps
                 ]
-                picks = select_best(valid_scored, max_show, float(self.cfg.select.min_gap_s), only_searchable=True)
-                # For human viewing: show searchable best faces topped up with best non-searchable valid faces.
+
+                # Strict face-match eligibility gate (Tier 1 MATCHABLE vs Tier 2 PERSON_NO_FACE):
+                # only sharp, frontal/semi-frontal, Grade A/B faces may enter embeddings & Milvus.
+                scfg = self.cfg.search
+                min_match_iod = float(scfg.get("min_match_iod", 20.0))
+                max_match_yaw = float(scfg.get("max_match_yaw", 40.0))
+                max_match_pitch = float(scfg.get("max_match_pitch", 30.0))
+                min_match_vis = float(scfg.get("min_match_visible_frac", 0.45))
+
+                def _is_matchable(sf) -> bool:
+                    raw = sf.q.raw
+                    return (
+                        bool(sf.q.searchable)
+                        and sf.q.grade in ("A", "B")
+                        and "NON_FACE" not in sf.q.flags
+                        and "FULL_COVER" not in sf.q.flags
+                        and float(raw.get("iod_px", 0.0)) >= min_match_iod
+                        and abs(float(raw.get("yaw", 0.0))) <= max_match_yaw
+                        and abs(float(raw.get("pitch", 0.0))) <= max_match_pitch
+                        and float(raw.get("visible_frac", 0.0)) >= min_match_vis
+                    )
+
+                matchable_scored = [sf for sf in valid_scored if _is_matchable(sf)]
+                picks = select_best(matchable_scored, max_show, float(self.cfg.select.min_gap_s), only_searchable=True)
+                # For human viewing: show matchable best faces topped up with best non-matchable valid previews.
                 all_best = select_best(valid_scored, max_show, float(self.cfg.select.min_gap_s), only_searchable=False)
                 seen_pts = {round(sf.obs.pts, 3) for sf in picks}
                 show = list(picks)
@@ -637,10 +662,10 @@ class RemoteWorker:
                         head_frame_arc = f"head/t{pt.track_id}_frame.jpg"
                         zf.writestr(head_frame_arc, _encode_jpg(hf))
 
-                # Embed strict searchable faces when available; otherwise embed the best detected
-                # face(s) as a low-quality query fallback so "Run Face Match" stays enabled in the UI.
-                embed_targets = picks if picks else show[:1]
-                low_quality_emb = (not picks) and bool(embed_targets)
+                # ONLY embed strictly matchable faces (Tier 1). Person tracks without a matchable
+                # face are returned as Tier 2 PERSON_NO_FACE with boxed full frames and NEVER enter Milvus.
+                embed_targets = list(picks)
+                match_status = "matchable" if embed_targets else "person_no_face"
                 vecs = None
                 tmpl_key = None
                 weights: list[float] = []
@@ -692,7 +717,7 @@ class RemoteWorker:
                             "raw": sf.q.raw,
                             "flags": list(sf.q.flags),
                             "caps": list(sf.q.caps),
-                            "searchable": bool(sf.q.searchable),
+                            "searchable": id(sf) in pick_idx,
                             "detview_corrected": bool(sf.obs.detview_corrected),
                             "crop_file": crop_arc,
                             "aligned_file": aligned_arc,
@@ -730,13 +755,22 @@ class RemoteWorker:
                             "frames": stats.frames,
                             "frames_with_face": stats.frames_with_face,
                             "faces_scored": len(scored),
-                            "searchable": sum(1 for f in scored if f.q.searchable),
-                            "low_quality_query": low_quality_emb,
+                            "searchable": len(matchable_scored),
+                            "low_quality_query": False,
+                            "match_status": match_status,
                             "frame_pts": round(float(frame_pts), 3) if frame_pts is not None else None,
                             "outside_zone": False,
                             "inside_atm_score": zf_info.get("inside_atm_score", 1.0),
                             "segments": segs,
-                            "note": None if show else fallback_note,
+                            "note": (
+                                None
+                                if embed_targets
+                                else (
+                                    "Face visible only briefly/blurry or angled (not face-matchable)"
+                                    if show
+                                    else fallback_note
+                                )
+                            ),
                         },
                         "template_key": tmpl_key,
                         "faces": faces_out,
@@ -750,12 +784,13 @@ class RemoteWorker:
                 track_entries,
                 emb_arrays,
                 body_descs,
-                face_sim_auto=float(dcfg.get("face_sim", 0.45)),
-                face_sim_low_q=float(dcfg.get("face_sim_low_q", 0.62)),
-                face_sim_min=float(dcfg.get("face_sim_min", 0.25)),
-                body_sim_auto=float(dcfg.get("body_sim", 0.75)),
-                body_conflict_sim=float(dcfg.get("body_conflict_sim", 0.58)),
-                possible_dup_sim=float(dcfg.get("possible_dup_sim", 0.32)),
+                face_sim_auto=float(dcfg.get("face_sim", 0.48)),
+                face_sim_low_q=float(dcfg.get("face_sim_low_q", 0.65)),
+                face_sim_min=float(dcfg.get("face_sim_min", 0.30)),
+                body_sim_auto=float(dcfg.get("body_sim", 0.78)),
+                body_conflict_sim=float(dcfg.get("body_conflict_sim", 0.65)),
+                face_override_sim=float(dcfg.get("face_override_sim", 0.68)),
+                possible_dup_sim=float(dcfg.get("possible_dup_sim", 0.35)),
                 max_overlap_s=float(dcfg.get("max_overlap_s", 1.0)),
                 max_faces=max_show,
             )

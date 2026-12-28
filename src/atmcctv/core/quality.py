@@ -96,12 +96,18 @@ def finalize(raw: dict, flags: list[str], cfg, *, touches_edge: bool, head_out_o
         caps.append("head out of frame")
     if raw["visible_frac"] < 0.35:
         caps.append("visible face fraction < 0.35")
-    if caps:
+    if "NON_FACE" in flags:
+        caps.append("semantic face features missing (non-face)")
+        total = min(total, 15.0)
+    elif caps:
         total = min(total, cap_val)
     total = round(total, 2)
     grade = grade_of(total, cfg)
     searchable = (
-        grade != "C" and raw["visible_frac"] >= float(cfg.search.min_visible_frac) and "FULL_COVER" not in flags
+        grade != "C"
+        and raw["visible_frac"] >= float(cfg.search.min_visible_frac)
+        and "FULL_COVER" not in flags
+        and "NON_FACE" not in flags
     )
     return QualityResult(
         total=total,
@@ -184,14 +190,22 @@ def parse_measures(mask: np.ndarray, crop: np.ndarray, lmk_crop: np.ndarray) -> 
     else:
         lr = 2.0
     hat_in_region = frac((HAT,))
+    parse_unrel = hat_in_region > PARSE_UNRELIABLE_HAT
+    eyes_f = frac((L_EYE, R_EYE))
+    lower_f = frac((NOSE, MOUTH, U_LIP, L_LIP))
+    feature_f = frac((L_BROW, R_BROW, L_EYE, R_EYE, NOSE, MOUTH, U_LIP, L_LIP))
+    # Reject non-face regions (legs, hands, road patches, glare): they lack eyes/nose/mouth classes.
+    non_face = (not parse_unrel) and (feature_f < 0.04 or (eyes_f <= 0.0 and lower_f < 0.015))
     return {
         # BiSeNet's failure mode on blurred / silhouetted faces is to label the whole face "hat".
         # A hat covering the eyes-nose-mouth hull is implausible, so the parse is treated as unreliable.
-        "parse_unreliable": hat_in_region > PARSE_UNRELIABLE_HAT,
+        "parse_unreliable": parse_unrel,
         "hat_in_region": hat_in_region,
         "visible_frac": frac(VISIBLE),
-        "lower_face_frac": frac((NOSE, MOUTH, U_LIP, L_LIP)),
-        "eyes_frac": frac((L_EYE, R_EYE)),
+        "feature_frac": feature_f,
+        "non_face": non_face,
+        "lower_face_frac": lower_f,
+        "eyes_frac": eyes_f,
         "cover_frac": frac((HAT, HAIR, CLOTH, NECK, NECK_L)),
         "eyeglass_frac": frac((EYE_G,)),
         "hat_above_brow": hat_above,
@@ -363,13 +377,22 @@ def prefilter(obs: list[FaceObs], n: int, n_bins: int = 8) -> list[FaceObs]:
 
     chosen: list[int] = []
     chosen_set: set[int] = set()
+    # Always preserve the single sharpest & single most-frontal valid frame so an instantaneous flash isn't starved.
+    if obs:
+        sharpest_i = max(range(len(obs)), key=lambda i: laplacian_var(obs[i].aligned) if float(np.linalg.norm(obs[i].lmk5[1] - obs[i].lmk5[0])) >= 12.0 else -1.0)
+        frontal_i = max(range(len(obs)), key=lambda i: _landmark_frontal_proxy(obs[i].lmk5) * obs[i].det_conf)
+        for must_i in (sharpest_i, frontal_i):
+            if must_i not in chosen_set and len(chosen) < n:
+                chosen.append(must_i)
+                chosen_set.add(must_i)
     per_bin = max(1, n // max(1, sum(1 for b in bins if b)))
     for b in bins:
         for idx in b[:per_bin]:
             if len(chosen) >= n:
                 break
-            chosen.append(idx)
-            chosen_set.add(idx)
+            if idx not in chosen_set:
+                chosen.append(idx)
+                chosen_set.add(idx)
 
     if len(chosen) < n:
         rest = sorted((i for i in range(len(obs)) if i not in chosen_set), key=lambda idx: -scores[idx])

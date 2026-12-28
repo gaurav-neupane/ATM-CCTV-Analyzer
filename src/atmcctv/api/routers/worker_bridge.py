@@ -361,7 +361,12 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
         stored_weights: list[float] = []
         for fe in te.get("faces", []):
             emb_key = fe.get("emb_key")
-            vec = embs[emb_key].astype(np.float32) if (embs is not None and emb_key and emb_key in embs) else None
+            is_searchable = bool(fe.get("searchable", False))
+            vec = (
+                embs[emb_key].astype(np.float32)
+                if (embs is not None and emb_key and emb_key in embs and is_searchable)
+                else None
+            )
             fr = FaceRow(
                 track_id=track.id,
                 clip_id=clip.id,
@@ -401,7 +406,7 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
                 setattr(fr, f"{kind}_path", paths.rel(out_p))
                 setattr(fr, f"{kind}_sha256", _sha256_bytes(raw))
 
-            if vec is not None:
+            if vec is not None and fr.searchable:
                 face_vecs_to_add[fr.id] = vec
                 f2t[fr.id] = track.id
                 stored_face_ids.append(fr.id)
@@ -409,7 +414,7 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
             n_faces += 1
 
         t_key = te.get("template_key")
-        if embs is not None and t_key and t_key in embs:
+        if embs is not None and t_key and t_key in embs and stored_face_ids:
             tv = embs[t_key].astype(np.float32)
             s.add(
                 Template(

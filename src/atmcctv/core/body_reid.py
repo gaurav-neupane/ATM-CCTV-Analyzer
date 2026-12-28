@@ -112,12 +112,13 @@ def dedup_tracks(
     emb_arrays: dict[str, np.ndarray],
     body_descs: dict[int, np.ndarray],
     *,
-    face_sim_auto: float = 0.45,
-    face_sim_low_q: float = 0.62,
-    face_sim_min: float = 0.25,
-    body_sim_auto: float = 0.75,
-    body_conflict_sim: float = 0.58,
-    possible_dup_sim: float = 0.32,
+    face_sim_auto: float = 0.48,
+    face_sim_low_q: float = 0.65,
+    face_sim_min: float = 0.30,
+    body_sim_auto: float = 0.78,
+    body_conflict_sim: float = 0.65,
+    face_override_sim: float = 0.68,
+    possible_dup_sim: float = 0.35,
     max_overlap_s: float = 1.0,
     max_faces: int = 5,
 ) -> list[dict[str, Any]]:
@@ -189,32 +190,39 @@ def dedup_tracks(
             gap_s = _min_gap_s(segs_i, segs_j)
             spot_iou = _box_iou(ei.get("ref_bbox"), ej.get("ref_bbox"))
 
-            # Clothing-conflict veto: stop white-shirt vs red-shirt false merges on noisy CCTV faces.
+            # Clothing-conflict veto: stop different-outfit false merges on noisy/angled CCTV faces.
             clothing_conflict = (b_sim is not None) and (b_sim < body_conflict_sim)
-            if clothing_conflict and not (qi and qj and f_sim is not None and f_sim >= 0.65):
+            if clothing_conflict and not (qi and qj and f_sim is not None and f_sim >= face_override_sim):
                 if f_sim is not None and f_sim >= possible_dup_sim:
-                    possible_dups[i].append({"track_no": tj, "face_sim": round(f_sim, 3)})
-                    possible_dups[j].append({"track_no": ti, "face_sim": round(f_sim, 3)})
+                    possible_dups[i].append({"track_no": tj, "face_sim": round(f_sim, 3), "body_sim": round(b_sim, 3), "reason": "clothing_conflict"})
+                    possible_dups[j].append({"track_no": ti, "face_sim": round(f_sim, 3), "body_sim": round(b_sim, 3), "reason": "clothing_conflict"})
                 continue
 
             both_high_q = qi and qj
             strong_face = (f_sim is not None) and (
                 (both_high_q and f_sim >= face_sim_auto)
                 or ((not both_high_q) and f_sim >= face_sim_low_q)
-                or ((not both_high_q) and f_sim >= face_sim_auto and b_sim is not None and b_sim >= 0.72)
+                or ((not both_high_q) and f_sim >= face_sim_auto and b_sim is not None and b_sim >= 0.75)
             )
-            strong_body = (b_sim is not None) and (b_sim >= body_sim_auto) and (
-                f_sim is None or f_sim >= face_sim_min
+            # NEVER auto-merge on clothing alone without a corroborating face match (HSV washes out under IR/backlight).
+            strong_body = (
+                (b_sim is not None)
+                and (b_sim >= body_sim_auto)
+                and (f_sim is not None and f_sim >= face_sim_min)
             )
+            clothing_only_match = (b_sim is not None) and (b_sim >= body_sim_auto) and (f_sim is None)
             same_spot = (
                 gap_s <= 10.0
                 and spot_iou >= 0.45
-                and (b_sim is not None and b_sim >= 0.72)
-                and (f_sim is None or f_sim >= 0.25)
+                and (b_sim is not None and b_sim >= 0.75)
+                and (f_sim is not None and f_sim >= face_sim_min)
             )
             if strong_face or strong_body or same_spot:
                 rank = (f_sim if f_sim is not None else 0.0) + 0.5 * (b_sim if b_sim is not None else 0.0) + 0.3 * spot_iou
                 pairs.append((rank, i, j, f_sim, b_sim, strong_face))
+            elif clothing_only_match:
+                possible_dups[i].append({"track_no": tj, "body_sim": round(b_sim, 3), "reason": "clothing_only"})
+                possible_dups[j].append({"track_no": ti, "body_sim": round(b_sim, 3), "reason": "clothing_only"})
             elif f_sim is not None and f_sim >= possible_dup_sim:
                 possible_dups[i].append({"track_no": tj, "face_sim": round(f_sim, 3)})
                 possible_dups[j].append({"track_no": ti, "face_sim": round(f_sim, 3)})
