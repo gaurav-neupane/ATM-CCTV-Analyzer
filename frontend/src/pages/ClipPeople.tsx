@@ -145,7 +145,7 @@ export default function ClipPeople() {
                         </>
                       ) : (
                         <div className="text-muted">
-                          {person.note || "Face too small or occluded — showing full body crop."}
+                          {person.note || "No clear face visible — showing broad head & body crop."}
                         </div>
                       )}
                     </div>

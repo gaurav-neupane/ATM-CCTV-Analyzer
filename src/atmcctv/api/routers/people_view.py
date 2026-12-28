@@ -13,7 +13,7 @@ from ... import paths
 from ...core.index import FaceIndex, band_of, effective_bands
 from ...db.models import Case, Clip, FaceRow, Template, Track, User
 from ...settings import get_config
-from ..deps import APIError, clip_or_404, get_db, viewer
+from ..deps import APIError, clip_or_404, get_db, media_user, viewer
 
 router = APIRouter(tags=["people-view"])
 
@@ -126,7 +126,7 @@ def case_detected_people(
 
 
 @router.get("/media/track/{track_id}/body")
-def track_body_image(track_id: int, u: User = Depends(viewer), s: Session = Depends(get_db)):
+def track_body_image(track_id: int, u: User = Depends(media_user), s: Session = Depends(get_db)):
     tr = s.get(Track, track_id)
     if not tr:
         raise HTTPException(status_code=404, detail="Track not found")
@@ -139,7 +139,7 @@ def track_body_image(track_id: int, u: User = Depends(viewer), s: Session = Depe
 
 
 @router.get("/media/track/{track_id}/head")
-def track_head_image(track_id: int, u: User = Depends(viewer), s: Session = Depends(get_db)):
+def track_head_image(track_id: int, u: User = Depends(media_user), s: Session = Depends(get_db)):
     tr = s.get(Track, track_id)
     if not tr:
         raise HTTPException(status_code=404, detail="Track not found")

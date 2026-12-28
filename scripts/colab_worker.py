@@ -232,16 +232,17 @@ class RemoteWorker:
         x0, y0, x1, y1 = [float(v) for v in best.bbox]
         w, h = max(1.0, x1 - x0), max(1.0, y1 - y0)
         if track.source == "face":
-            X0 = max(0, int(x0 - 0.35 * w))
-            Y0 = max(0, int(y0 - 0.35 * h))
-            X1 = min(W, int(x1 + 0.35 * w))
-            Y1 = min(H, int(y1 + 0.35 * h))
+            X0 = max(0, int(x0 - 0.65 * w))
+            Y0 = max(0, int(y0 - 0.55 * h))
+            X1 = min(W, int(x1 + 0.65 * w))
+            Y1 = min(H, int(y1 + 0.75 * h))
         else:
-            head_y1 = y0 + 0.42 * h
-            X0 = max(0, int(x0 - 0.15 * w))
-            Y0 = max(0, int(y0 - 0.12 * h))
-            X1 = min(W, int(x1 + 0.15 * w))
-            Y1 = min(H, int(head_y1 + 0.10 * h))
+            # Broad head-and-shoulders crop with generous margin for visual context on low-res CCTV.
+            head_y1 = y0 + 0.50 * h
+            X0 = max(0, int(x0 - 0.30 * w))
+            Y0 = max(0, int(y0 - 0.22 * h))
+            X1 = min(W, int(x1 + 0.30 * w))
+            Y1 = min(H, int(head_y1 + 0.15 * h))
         crop = frame[Y0:Y1, X0:X1]
         return crop.copy() if crop.size else None
 
@@ -607,6 +608,11 @@ class RemoteWorker:
                     )
 
                 segs = [{"t_start": round(float(pt.t_start), 2), "t_end": round(float(pt.t_end), 2)}]
+                fallback_note = (
+                    "Face too small (broad head & body crop saved)"
+                    if len(scored) > 0
+                    else "No clear face visible (broad head & body crop saved)"
+                )
                 ref_bbox = (
                     [round(float(v), 4) for v in np.median(np.stack([s.bbox for s in pt.samples]), axis=0)]
                     if pt.samples
@@ -631,6 +637,7 @@ class RemoteWorker:
                             "outside_zone": False,
                             "inside_atm_score": zf_info.get("inside_atm_score", 1.0),
                             "segments": segs,
+                            "note": None if show else fallback_note,
                         },
                         "template_key": tmpl_key,
                         "faces": faces_out,
@@ -645,8 +652,10 @@ class RemoteWorker:
                 emb_arrays,
                 body_descs,
                 face_sim_auto=float(dcfg.get("face_sim", 0.45)),
+                face_sim_low_q=float(dcfg.get("face_sim_low_q", 0.62)),
                 face_sim_min=float(dcfg.get("face_sim_min", 0.25)),
                 body_sim_auto=float(dcfg.get("body_sim", 0.75)),
+                body_conflict_sim=float(dcfg.get("body_conflict_sim", 0.58)),
                 possible_dup_sim=float(dcfg.get("possible_dup_sim", 0.32)),
                 max_overlap_s=float(dcfg.get("max_overlap_s", 1.0)),
                 max_faces=max_show,

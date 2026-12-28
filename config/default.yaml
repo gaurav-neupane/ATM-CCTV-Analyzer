@@ -128,9 +128,11 @@ dense:
   hold_s: 0.4
 
 dedup:
-  face_sim: 0.45             # auto-merge same person within ONE video if pairwise max AdaFace sim >= this
+  face_sim: 0.45             # auto-merge same person within ONE video (Grade A/B pair, no clothing conflict)
+  face_sim_low_q: 0.62       # stricter threshold when both faces are Grade C / low-res
   face_sim_min: 0.25         # minimum face sim required alongside strong clothing/body match
   body_sim: 0.75             # intra-video clothing HSV cosine similarity (handles backlit white shirts; clip-only)
+  body_conflict_sim: 0.58    # hard veto: never auto-merge tracks with clearly different clothing (e.g. white vs red)
   possible_dup_sim: 0.32     # borderline range flagged in UI as possible duplicate
   max_overlap_s: 1.0         # hard guard: never merge tracks coexisting longer than this
 

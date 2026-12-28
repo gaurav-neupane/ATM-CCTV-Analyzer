@@ -103,14 +103,20 @@ def _box_iou(a: list[float] | None, b: list[float] | None) -> float:
     return float(inter / ua) if ua > 0 else 0.0
 
 
+def _has_quality_face(entry: dict[str, Any]) -> bool:
+    return any(f.get("searchable") and f.get("grade") in ("A", "B") for f in (entry.get("faces") or []))
+
+
 def dedup_tracks(
     entries: list[dict[str, Any]],
     emb_arrays: dict[str, np.ndarray],
     body_descs: dict[int, np.ndarray],
     *,
     face_sim_auto: float = 0.45,
+    face_sim_low_q: float = 0.62,
     face_sim_min: float = 0.25,
     body_sim_auto: float = 0.75,
+    body_conflict_sim: float = 0.58,
     possible_dup_sim: float = 0.32,
     max_overlap_s: float = 1.0,
     max_faces: int = 5,
@@ -120,13 +126,18 @@ def dedup_tracks(
     Rules:
       - Hard time-overlap guard: never merge tracks overlapping > `max_overlap_s`
         (checked complete-link against every member already in the target group).
-      - Auto-merge if pairwise max AdaFace similarity >= `face_sim_auto`.
-      - Auto-merge if clothing/body similarity >= `body_sim_auto` AND
-        (no face embedding on at least one side OR face_sim >= `face_sim_min`).
-      - Short-gap same-spot merge: if gap <= 10 s, reference bbox IoU >= 0.45,
-        and body_sim >= 0.65 (and face_sim is None or >= 0.20).
-      - Borderline face matches (`possible_dup_sim <= face_sim < face_sim_auto`)
-        are kept separate and flagged in `possible_duplicates`.
+      - Hard clothing-conflict veto: if both tracks have a valid body descriptor and
+        `body_sim < body_conflict_sim`, NEVER auto-merge (stops white vs red false merges)
+        unless both tracks have high-quality Grade A/B faces with `face_sim >= 0.65`.
+      - Quality-aware face threshold:
+          * Grade A/B pair: auto-merge if `face_sim >= face_sim_auto` (no clothing conflict).
+          * Grade C / low-res pair: auto-merge if `face_sim >= face_sim_low_q` (no conflict)
+            OR (`face_sim >= face_sim_auto` AND `body_sim >= 0.72`).
+      - Strong clothing match: auto-merge if `body_sim >= body_sim_auto` AND
+        (no face embedding on at least one side OR `face_sim >= face_sim_min`).
+      - Short-gap same-spot merge: if `gap <= 10 s`, bbox IoU >= 0.45,
+        `body_sim >= 0.72`, and (`face_sim is None` OR `face_sim >= 0.25`).
+      - Borderline matches are kept separate and flagged in `possible_duplicates`.
       - Outside-zone tracks are passed through untouched (never merged into inside tracks).
     """
     inside_idxs = [i for i, e in enumerate(entries) if not e.get("outside_zone")]
@@ -162,11 +173,13 @@ def dedup_tracks(
         ei = entries[i]
         ti = int(ei["track_no"])
         bi = body_descs.get(ti)
+        qi = _has_quality_face(ei)
         segs_i = ei.get("segments") or []
         for jj in range(ii + 1, len(inside_idxs)):
             j = inside_idxs[jj]
             ej = entries[j]
             tj = int(ej["track_no"])
+            qj = _has_quality_face(ej)
             segs_j = ej.get("segments") or []
             if segments_overlap_s(segs_i, segs_j) > max_overlap_s:
                 continue
@@ -176,15 +189,28 @@ def dedup_tracks(
             gap_s = _min_gap_s(segs_i, segs_j)
             spot_iou = _box_iou(ei.get("ref_bbox"), ej.get("ref_bbox"))
 
-            strong_face = (f_sim is not None) and (f_sim >= face_sim_auto)
+            # Clothing-conflict veto: stop white-shirt vs red-shirt false merges on noisy CCTV faces.
+            clothing_conflict = (b_sim is not None) and (b_sim < body_conflict_sim)
+            if clothing_conflict and not (qi and qj and f_sim is not None and f_sim >= 0.65):
+                if f_sim is not None and f_sim >= possible_dup_sim:
+                    possible_dups[i].append({"track_no": tj, "face_sim": round(f_sim, 3)})
+                    possible_dups[j].append({"track_no": ti, "face_sim": round(f_sim, 3)})
+                continue
+
+            both_high_q = qi and qj
+            strong_face = (f_sim is not None) and (
+                (both_high_q and f_sim >= face_sim_auto)
+                or ((not both_high_q) and f_sim >= face_sim_low_q)
+                or ((not both_high_q) and f_sim >= face_sim_auto and b_sim is not None and b_sim >= 0.72)
+            )
             strong_body = (b_sim is not None) and (b_sim >= body_sim_auto) and (
                 f_sim is None or f_sim >= face_sim_min
             )
             same_spot = (
                 gap_s <= 10.0
                 and spot_iou >= 0.45
-                and (b_sim is not None and b_sim >= 0.65)
-                and (f_sim is None or f_sim >= 0.20)
+                and (b_sim is not None and b_sim >= 0.72)
+                and (f_sim is None or f_sim >= 0.25)
             )
             if strong_face or strong_body or same_spot:
                 rank = (f_sim if f_sim is not None else 0.0) + 0.5 * (b_sim if b_sim is not None else 0.0) + 0.3 * spot_iou
