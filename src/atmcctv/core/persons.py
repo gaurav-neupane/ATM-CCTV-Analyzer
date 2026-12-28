@@ -416,6 +416,15 @@ def coarse_pass(
     if fascia:
         person_tracks = _link_faces(person_tracks, list(face_tracks.values()))
     person_tracks = merge_fragments(person_tracks, float(cfg.coarse.merge_gap_s))
+    # Split any person track across long empty-doorway gaps or clear clothing changes (prevents ID swaps).
+    person_tracks = split_tracks_on_gaps(
+        person_tracks,
+        raw_uid=raw_uid,
+        body_capture=body,
+        min_gap_s=float(cfg.coarse.get("split_min_gap_s", 0.6)),
+        hard_gap_s=float(cfg.coarse.get("split_hard_gap_s", 1.2)),
+        body_sim_thresh=float(cfg.coarse.get("split_body_sim", 0.72)),
+    )
     person_tracks = [
         t
         for t in person_tracks
@@ -496,6 +505,75 @@ def _link_faces(persons: list[PersonTrack], faces: list[PersonTrack]) -> list[Pe
             continue
         else:
             out.append(ft)
+    return out
+
+
+def split_tracks_on_gaps(
+    tracks: list[PersonTrack],
+    *,
+    raw_uid: dict[int, int] | None = None,
+    body_capture=None,
+    min_gap_s: float = 0.6,
+    hard_gap_s: float = 1.2,
+    body_sim_thresh: float = 0.72,
+) -> list[PersonTrack]:
+    """Split person tracks across disappearance gaps so exiting & entering customers never share one ID.
+
+    - Gap >= `hard_gap_s`: always split (empty doorway between two different people).
+    - `min_gap_s` <= gap < `hard_gap_s`: split if body crop HSV similarity before vs after drops below `body_sim_thresh`.
+    """
+    import cv2
+
+    from .body_reid import body_descriptor, body_similarity
+
+    next_id = max((t.track_id for t in tracks if t.source == "person"), default=0) + 1
+
+    def _desc_for(samples: list[TrackSample], pick_last: bool):
+        if raw_uid is None or body_capture is None or not samples:
+            return None
+        uids = {raw_uid[id(s)] for s in samples if id(s) in raw_uid}
+        cands = body_capture.for_uids(uids)
+        if not cands:
+            return None
+        t_lo, t_hi = samples[0].pts, samples[-1].pts
+        in_seg = [c for c in cands if t_lo <= c.pts <= t_hi]
+        if not in_seg:
+            return None
+        chosen = max(in_seg, key=lambda c: c.pts) if pick_last else min(in_seg, key=lambda c: c.pts)
+        img = cv2.imdecode(np.frombuffer(chosen.jpg, np.uint8), cv2.IMREAD_COLOR)
+        return body_descriptor(img)
+
+    out: list[PersonTrack] = []
+    for t in tracks:
+        if t.source != "person" or len(t.samples) < 2:
+            out.append(t)
+            continue
+        samples = sorted(t.samples, key=lambda s: s.pts)
+        segs: list[list[TrackSample]] = [[samples[0]]]
+        for s in samples[1:]:
+            gap = float(s.pts - segs[-1][-1].pts)
+            do_split = False
+            if gap >= hard_gap_s:
+                do_split = True
+            elif gap >= min_gap_s:
+                d_before = _desc_for(segs[-1], pick_last=True)
+                # Peek upcoming sample descriptor if available via body_capture
+                d_after = _desc_for([s], pick_last=False)
+                sim = body_similarity(d_before, d_after)
+                if sim is not None and sim < body_sim_thresh:
+                    do_split = True
+            if do_split:
+                segs.append([s])
+            else:
+                segs[-1].append(s)
+        if len(segs) == 1:
+            out.append(t)
+            continue
+        for idx, seg in enumerate(segs):
+            tid = t.track_id if idx == 0 else next_id
+            if idx > 0:
+                next_id += 1
+            out.append(PersonTrack(tid, t.source, seg))
     return out
 
 

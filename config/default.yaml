@@ -48,9 +48,9 @@ det:
 coarse:
   sample_fps: 5
   person_conf: 0.30
-  lost_s: 3.5                # tightened from 8 s to prevent track ID recycling on ATM turnovers
+  lost_s: 1.5                # tightened to prevent BoT-SORT ID recycling across doorway exits/entries
   min_track_s: 0.6           # keep brief peeks/entries while still dropping single-frame noise
-  merge_gap_s: 2.0
+  merge_gap_s: 0.8           # tightened to avoid gluing a newly entering person onto an exited track
   imgsz: 640
   batch: 16                # pose frames per GPU batch in the tracked pass (BoT-SORT still runs frame by frame)
   ghost_filter: true       # ignore person boxes that never move (people printed on wall posters)

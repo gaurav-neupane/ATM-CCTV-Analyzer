@@ -128,3 +128,52 @@ def test_link_faces_drops_lower_body_false_positive_face():
     )
     res = _link_faces([p], [f_knee])
     assert len(res) == 1 and res[0].track_id == 1
+
+
+def test_split_tracks_on_empty_doorway_gap():
+    from atmcctv.core.persons import split_tracks_on_gaps
+
+    s_man = [
+        TrackSample(t, np.array([180, 30, 380, 350], np.float32), np.zeros((17, 3), np.float32), 0.9, False)
+        for t in (39.0, 40.0, 40.625)
+    ]
+    s_woman = [
+        TrackSample(t, np.array([290, 70, 460, 330], np.float32), np.zeros((17, 3), np.float32), 0.9, False)
+        for t in (42.625, 42.825, 43.025)
+    ]
+    tr = PersonTrack(track_id=2, source="person", samples=s_man + s_woman)
+    out = split_tracks_on_gaps([tr], min_gap_s=0.6, hard_gap_s=1.2)
+    assert len(out) == 2
+    assert out[0].track_id == 2 and out[0].t_end == 40.625
+    assert out[1].track_id != 2 and out[1].t_start == 42.625
+
+
+def test_scene_fallback_rejects_background_doorway_legs():
+    from atmcctv.core.scene import score_track_inside_atm
+
+    cfg = load_config()
+    # Mirror Track 9: legs behind glass door [185, 1, 232, 87] on 640x360 frame
+    t_legs = PersonTrack(
+        track_id=9,
+        source="person",
+        samples=[
+            TrackSample(t, np.array([185, 1, 232, 87], np.float32), np.zeros((17, 3), np.float32), 0.6, True)
+            for t in (58.0, 62.0, 66.0)
+        ],
+    )
+    ok_legs, _sc, reason, _m = score_track_inside_atm(t_legs, {}, {}, 640, 360, "fascia", cfg)
+    assert ok_legs is False
+    assert "background" in reason
+
+    # Foreground woman inside ATM [275, 137, 455, 326]
+    t_woman = PersonTrack(
+        track_id=10,
+        source="person",
+        samples=[
+            TrackSample(t, np.array([275, 137, 455, 326], np.float32), np.zeros((17, 3), np.float32), 0.9, False)
+            for t in (50.0, 55.0, 60.0)
+        ],
+    )
+    ok_woman, _sc2, _r2, _m2 = score_track_inside_atm(t_woman, {}, {}, 640, 360, "fascia", cfg)
+    assert ok_woman is True
+

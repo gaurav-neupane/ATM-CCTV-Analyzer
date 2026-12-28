@@ -264,14 +264,18 @@ def score_track_inside_atm(
     speed_penalty = 0.30 if (dur < min_dwell_s and horiz_speed > max_passby_speed) else 0.0
 
     # Fast short pass-through far from camera gets soft-tagged likely_outside.
+    # Also reject boxes whose bottom edge (y1) stays in the top 35% of the frame (background legs behind door).
+    med_y1_frac = float(np.median([float(s.bbox[3]) / max(1.0, float(H)) for s in track.samples]))
+    far_top_edge = med_y1_frac < float(sc.get("min_y1_frac", 0.35))
     score = max(0.0, min(1.0, 0.50 * max(size_score, iod_score) + 0.30 * dwell_score + 0.20 * size_score - speed_penalty))
-    ok = (max_h >= min_h_frac) and score >= float(sc.get("fallback_thresh", 0.38))
+    ok = (not far_top_edge) and (max_h >= min_h_frac) and score >= float(sc.get("fallback_thresh", 0.38))
     if not ok:
-        reason = (
-            f"likely outside (h={max_h:.2f}<{min_h_frac:.2f})"
-            if max_h < min_h_frac
-            else f"brief pass-by (dur={dur:.1f}s, speed={horiz_speed:.2f})"
-        )
+        if far_top_edge:
+            reason = f"likely outside/background (y1={med_y1_frac:.2f}<0.35)"
+        elif max_h < min_h_frac:
+            reason = f"likely outside (h={max_h:.2f}<{min_h_frac:.2f})"
+        else:
+            reason = f"brief pass-by (dur={dur:.1f}s, speed={horiz_speed:.2f})"
     else:
         reason = f"foreground ATM track (score={score:.2f})"
     return ok, round(score, 4), reason, "fascia_fallback"
