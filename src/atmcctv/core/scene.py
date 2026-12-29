@@ -22,7 +22,7 @@ from .linking import point_in_polygon
 log = logging.getLogger(__name__)
 
 ATM_PROMPTS = ["atm machine", "cash machine", "bank kiosk"]
-DOOR_PROMPTS = ["glass door", "entrance door", "door"]
+DOOR_PROMPTS = ["glass door", "entrance door", "door", "door frame", "glass entrance", "entrance"]
 
 
 def _scene_cfg(cfg) -> dict[str, Any]:
@@ -264,14 +264,19 @@ def score_track_inside_atm(
     speed_penalty = 0.30 if (dur < min_dwell_s and horiz_speed > max_passby_speed) else 0.0
 
     # Fast short pass-through far from camera gets soft-tagged likely_outside.
-    # Also reject boxes whose bottom edge (y1) stays in the top 35% of the frame (background legs behind door).
+    # Also reject boxes whose bottom edge (y1) stays in the top 35% of the frame (background legs behind door),
+    # or upper-half lateral passersby that never reach the foreground ATM zone.
     med_y1_frac = float(np.median([float(s.bbox[3]) / max(1.0, float(H)) for s in track.samples]))
+    max_y1_frac = float(max(float(s.bbox[3]) / max(1.0, float(H)) for s in track.samples))
     far_top_edge = med_y1_frac < float(sc.get("min_y1_frac", 0.35))
+    lateral_upper = max_y1_frac < 0.55 and (horiz_speed > 0.18 or dur < 1.5)
     score = max(0.0, min(1.0, 0.50 * max(size_score, iod_score) + 0.30 * dwell_score + 0.20 * size_score - speed_penalty))
-    ok = (not far_top_edge) and (max_h >= min_h_frac) and score >= float(sc.get("fallback_thresh", 0.38))
+    ok = (not far_top_edge) and (not lateral_upper) and (max_h >= min_h_frac) and score >= float(sc.get("fallback_thresh", 0.38))
     if not ok:
         if far_top_edge:
             reason = f"likely outside/background (y1={med_y1_frac:.2f}<0.35)"
+        elif lateral_upper:
+            reason = f"likely outside/lateral pass-by (max_y1={max_y1_frac:.2f}, speed={horiz_speed:.2f})"
         elif max_h < min_h_frac:
             reason = f"likely outside (h={max_h:.2f}<{min_h_frac:.2f})"
         else:

@@ -445,11 +445,16 @@ def coarse_pass(
         if is_ghost_track(np.stack([s.bbox for s in t.samples]), cands, H, t.duration):
             n_ghost += 1
             continue
-        # Drop brief non-person blobs (e.g. trash bins / bags) with neither confident pose keypoints nor high det conf.
-        if t.duration < 3.0 and t.samples:
-            max_kpt = max(float(s.kpts[(0, 1, 2, 3, 4, 5, 6), 2].max()) for s in t.samples)
-            max_conf = max(float(s.conf) for s in t.samples)
-            if max_kpt < 0.35 and max_conf < 0.45:
+        # Skeleton validity gate: reject non-person objects (trash bins, chairs, bags, shadows)
+        # that lack confident human head/shoulder/hip keypoints across the track.
+        if t.samples:
+            n_valid_pose = sum(
+                1
+                for s in t.samples
+                if int((s.kpts[(0, 1, 2, 3, 4, 5, 6, 11, 12), 2] >= 0.35).sum()) >= 2
+            )
+            mean_conf = float(np.mean([float(s.conf) for s in t.samples]))
+            if (n_valid_pose / len(t.samples)) < 0.20 and mean_conf < 0.55:
                 n_ghost += 1
                 continue
         kept.append(t)

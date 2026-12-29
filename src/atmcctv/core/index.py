@@ -296,11 +296,66 @@ class FaceIndex:
                 top = lst[:3]
                 o = out.setdefault(tid, {})
                 o["top3_mean"] = float(np.mean([s for s, _ in top]))
+                o["top2_mean"] = float(np.mean([s for s, _ in lst[:2]]))
+                o["n_face_hits"] = len(lst)
                 o["top_face_ids"] = [f for _, f in top]
         for tid, o in out.items():
             o["score"] = max(o.get("template_sim", -1.0), o.get("top3_mean", -1.0))
             o.setdefault("top_face_ids", [])
+            o.setdefault("n_face_hits", 0)
         return out
+
+
+def as_norm_z(
+    raw_sim: float,
+    q_cohort: np.ndarray,
+    g_cohort: np.ndarray,
+    top_k: int = 20,
+    min_std: float = 0.05,
+) -> float:
+    """Adaptive Symmetric Score Normalization (AS-Norm) to cancel blurry-face hubness.
+
+    Blurry/degraded embeddings have elevated mean similarity to *unrelated* impostors.
+    Subtracting each embedding's own top-K impostor mean cancels hubness bias cleanly.
+    """
+    def _stats(arr: np.ndarray) -> tuple[float, float]:
+        if arr.size == 0:
+            return 0.0, 1.0
+        k = min(top_k, arr.size)
+        top = np.partition(arr, arr.size - k)[-k:] if k < arr.size else arr
+        return float(np.mean(top)), max(min_std, float(np.std(top)))
+
+    mq, sq = _stats(q_cohort)
+    mg, sg = _stats(g_cohort)
+    return 0.5 * ((raw_sim - mq) / sq + (raw_sim - mg) / sg)
+
+
+def quality_adjust_match(
+    raw_score: float,
+    *,
+    q_lowres: bool = False,
+    g_lowres: bool = False,
+    n_face_hits: int = 1,
+    top2_mean: float | None = None,
+    as_z: float | None = None,
+) -> tuple[float, bool]:
+    """Return (adjusted_score, is_unverified_single_blurry).
+
+    Mitigates blurry-face false positives (MagFace/QMagFace + hubness principles):
+      - When either side is low-res/blurry and only 1 face frame backs the match, dampen score.
+      - When AS-Norm z-score is low (< 1.5 sigma above impostor hubs), dampen blurry pairs.
+    """
+    score = float(raw_score)
+    if (q_lowres or g_lowres) and top2_mean is not None and n_face_hits >= 2:
+        # Blend with top-2 agreement so a single outlier blurry frame cannot dominate.
+        score = 0.6 * min(score, float(top2_mean)) + 0.4 * score
+    unverified_single = (q_lowres or g_lowres) and n_face_hits <= 1
+    if unverified_single:
+        score *= 0.85
+    if (q_lowres or g_lowres) and as_z is not None and as_z < 1.5:
+        # Hubness penalty: score looks high only because one/both embeddings match everyone.
+        score *= 0.78
+    return round(score, 4), unverified_single
 
 
 class AppearanceIndex:

@@ -300,29 +300,39 @@ def dense_pass(
                 x0, y0, x1, y1 = _clip_box(region, W, H)
                 if x1 - x0 < 16 or y1 - y0 < 16:
                     continue
-                view, corrected = detview(frame[y0:y1, x0:x1], cfg)
-                prepared.append((tid, box, kpts, fbox, anchor, norm_h, head_visible, x0, y0, view, corrected, stats))
+                crop_raw = frame[y0:y1, x0:x1]
+                ch, cw = crop_raw.shape[:2]
+                # Adaptive 2x cubic upscale for small/distant/crouching crops so SCRFD catches partial faces.
+                scale = 2.0 if (max(ch, cw) < 200) else 1.0
+                if scale > 1.0:
+                    import cv2
+
+                    crop_in = cv2.resize(crop_raw, (int(cw * scale), int(ch * scale)), interpolation=cv2.INTER_CUBIC)
+                else:
+                    crop_in = crop_raw
+                view, corrected = detview(crop_in, cfg)
+                prepared.append((tid, box, kpts, fbox, anchor, norm_h, head_visible, x0, y0, scale, view, corrected, stats))
             if not prepared:
                 if progress and n % 10 == 0:
                     progress(min(0.99, n / total), f"dense pass {n}/{total} frames")
                 continue
             det_lists = (
-                list(pool.map(lambda p: fdet.detect(p[9]), prepared))
+                list(pool.map(lambda p: fdet.detect(p[10]), prepared))
                 if (pool and len(prepared) > 1)
-                else [fdet.detect(p[9]) for p in prepared]
+                else [fdet.detect(p[10]) for p in prepared]
             )
             # Global greedy 1:1 face-to-track assignment so two overlapping tracks
             # cannot claim the exact same face detection in one frame.
             candidates = []
-            for pi, ((tid, box, kpts, fbox, anchor, norm_h, head_visible, x0, y0, _view, corrected, stats), dets) in enumerate(
+            for pi, ((tid, box, kpts, fbox, anchor, norm_h, head_visible, x0, y0, scale, _view, corrected, stats), dets) in enumerate(
                 zip(prepared, det_lists)
             ):
                 if not dets:
                     continue
                 ebox = _expand(box, 1.2) if sources[tid] == "person" else _expand(fbox, 3.0)
                 for d in dets:
-                    b = d.bbox[:4] + np.array([x0, y0, x0, y0])
-                    lmk = d.landmarks + np.array([x0, y0])
+                    b = (d.bbox[:4] / scale) + np.array([x0, y0, x0, y0])
+                    lmk = (d.landmarks / scale) + np.array([x0, y0])
                     cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
                     if not (ebox[0] <= cx <= ebox[2] and ebox[1] <= cy <= ebox[3]):
                         continue
@@ -350,7 +360,7 @@ def dense_pass(
                 claimed_boxes.append(b)
 
             for pi, (d, b, lmk) in assigned.items():
-                tid, box, _kpts, fbox, anchor, norm_h, head_visible, x0, y0, _view, corrected, stats = prepared[pi]
+                tid, box, _kpts, fbox, anchor, norm_h, head_visible, x0, y0, _scale, _view, corrected, stats = prepared[pi]
                 if float(np.linalg.norm(lmk[1] - lmk[0])) < min_iod_skip:
                     continue
                 # face-level IoU identity for temporal consistency

@@ -448,7 +448,9 @@ class RemoteWorker:
             return zone_flags_raw.get(str(tid)) or {"outside_zone": False, "inside_atm_score": 1.0, "outside_reason": ""}
 
         # Split tracks into: outside (soft-tagged, body only), small inside (head+body fallback), big inside (dense).
-        min_h = max(90.0, 6.0 * float(self.cfg.quality.iod_min_px))
+        # Dynamic height gate (0.12 * H, min 40 px) so crouching/distant partial faces are NOT skipped.
+        meta_h = int((meta or {}).get("height") or 0)
+        min_h = max(40.0, 0.12 * meta_h) if meta_h > 0 else 48.0
         outside = [t for t in tracks if _zflag(t.track_id).get("outside_zone")]
         inside = [t for t in tracks if not _zflag(t.track_id).get("outside_zone")]
         big = [t for t in inside if t.source == "face" or max(s.bbox[3] - s.bbox[1] for s in t.samples) >= min_h]
@@ -690,17 +692,22 @@ class RemoteWorker:
                     else ("lowres_matchable" if embed_targets else "person_no_face")
                 )
                 vecs = None
+                feat_norms: list[float] = []
                 tmpl_key = None
                 weights: list[float] = []
                 if embed_targets:
-                    vecs = emb.embed(
+                    vecs, feat_norms = emb.embed_with_norms(
                         self.registry,
                         [sf.obs.aligned for sf in embed_targets],
                         enhanced=[False] * len(embed_targets),
                         searchable=[True] * len(embed_targets),
                         batch=int(self.cfg.dense.batch),
                     )
-                    tmpl, weights = emb.template(vecs, [sf.q.total for sf in embed_targets])
+                    tmpl, weights = emb.template(
+                        vecs,
+                        [sf.q.total for sf in embed_targets],
+                        feat_norms=feat_norms,
+                    )
                     tmpl_key = f"t{pt.track_id}_tmpl"
                     emb_arrays[tmpl_key] = tmpl.astype(np.float32)
 
@@ -781,6 +788,7 @@ class RemoteWorker:
                             "searchable": len(matchable_scored),
                             "low_quality_query": low_quality_emb,
                             "match_status": match_status,
+                            "feat_norm_mean": round(float(np.mean(feat_norms)), 3) if feat_norms else None,
                             "frame_pts": round(float(frame_pts), 3) if frame_pts is not None else None,
                             "outside_zone": False,
                             "inside_atm_score": zf_info.get("inside_atm_score", 1.0),

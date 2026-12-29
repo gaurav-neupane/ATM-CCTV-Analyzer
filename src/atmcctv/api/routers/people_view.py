@@ -212,6 +212,23 @@ def match_track_in_db(track_id: int, u: User = Depends(viewer), s: Session = Dep
     face_sims: dict[int, float] = {}
     raw = idx.search(q_vec, f2t, k_faces=max(2000, n_faces), face_sims_out=face_sims)
 
+    # Prepare cohort matrix for AS-Norm hubness cancellation (pure NumPy, <1 ms).
+    from ...core.index import as_norm_z, quality_adjust_match
+
+    all_tmpls = s.exec(select(Template).where(Template.vector.is_not(None))).all()
+    tmpl_by_tid = {}
+    for tm in all_tmpls:
+        v = np.frombuffer(tm.vector, np.float32)
+        n = float(np.linalg.norm(v))
+        if n > 0:
+            tmpl_by_tid[tm.track_id] = v / n
+    q_norm = q_vec / max(1e-8, float(np.linalg.norm(q_vec)))
+    use_asnorm = len(tmpl_by_tid) >= 8
+    cohort_tids = list(tmpl_by_tid.keys())
+    cohort_mat = np.stack([tmpl_by_tid[k] for k in cohort_tids], axis=0) if use_asnorm else None
+    q_cohort = (cohort_mat @ q_norm) if cohort_mat is not None else np.empty(0, np.float32)
+    q_lowres = bool((tr.stats_json or {}).get("low_quality_query", False))
+
     # Exclude the query track itself so results show other appearances across videos/cases.
     ranked = [
         (tid, r)
@@ -252,7 +269,25 @@ def match_track_in_db(track_id: int, u: User = Depends(viewer), s: Session = Dep
             face_items.append(_face_brief(f, sim))
         face_items.sort(key=lambda x: -(x["score"] if x["score"] is not None else -1.0))
 
-        score = float(r["score"])
+        raw_score = float(r["score"])
+        g_lowres = bool((mtr.stats_json or {}).get("low_quality_query", False))
+        as_z = None
+        if use_asnorm and cohort_mat is not None and tid in tmpl_by_tid:
+            g_cohort = cohort_mat @ tmpl_by_tid[tid]
+            # Exclude self from cohort stats
+            keep_mask = np.array([k != tr.id and k != tid for k in cohort_tids], dtype=bool)
+            as_z = round(as_norm_z(raw_score, q_cohort[keep_mask], g_cohort[keep_mask]), 3)
+        adj_score, unverified_single = quality_adjust_match(
+            raw_score,
+            q_lowres=q_lowres,
+            g_lowres=g_lowres,
+            n_face_hits=int(r.get("n_face_hits", len(face_items))),
+            top2_mean=r.get("top2_mean"),
+            as_z=as_z,
+        )
+        band = band_of(adj_score, bands) or "low"
+        if unverified_single and band == "strong":
+            band = "possible"
         matches.append(
             {
                 "track_id": mtr.id,
@@ -264,13 +299,17 @@ def match_track_in_db(track_id: int, u: User = Depends(viewer), s: Session = Dep
                 "case_title": mcase.title if mcase else "",
                 "same_clip": mclip.id == clip.id,
                 "same_case": mclip.case_id == clip.case_id,
-                "score": round(score, 4),
-                "band": band_of(score, bands) or "low",
+                "score": round(adj_score, 4),
+                "raw_score": round(raw_score, 4),
+                "as_norm_z": as_z,
+                "unverified_single": unverified_single,
+                "band": band,
                 "t_start": round(float(mtr.t_start), 2),
                 "t_end": round(float(mtr.t_end), 2),
                 "faces": face_items,
             }
         )
+    matches.sort(key=lambda m: -float(m["score"]))
 
     return {
         "track_id": tr.id,

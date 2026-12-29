@@ -177,3 +177,58 @@ def test_scene_fallback_rejects_background_doorway_legs():
     ok_woman, _sc2, _r2, _m2 = score_track_inside_atm(t_woman, {}, {}, 640, 360, "fascia", cfg)
     assert ok_woman is True
 
+
+def test_template_feat_norm_weighting_prefers_sharp_embedding():
+    from atmcctv.core.embed import template
+
+    e_sharp = np.array([1.0, 0.0, 0.0], np.float32)
+    e_blur = np.array([0.0, 1.0, 0.0], np.float32)
+    # Equal quality totals, but sharp frame has 4x higher pre-norm magnitude.
+    t_vec, weights = template(
+        np.stack([e_sharp, e_blur]),
+        [50.0, 50.0],
+        outlier_sim=None,
+        feat_norms=[24.0, 6.0],
+    )
+    assert weights[0] > weights[1]
+    assert t_vec[0] > t_vec[1]
+
+
+def test_as_norm_and_quality_adjust_suppress_blurry_hub():
+    from atmcctv.core.index import as_norm_z, quality_adjust_match
+
+    # Blurry hub matches unrelated cohort at ~0.48 mean -> raw 0.55 yields low z-score (<1.5)
+    hub_cohort = np.full(20, 0.48, dtype=np.float32)
+    z_hub = as_norm_z(0.55, hub_cohort, hub_cohort)
+    assert z_hub < 1.5
+
+    # Sharp genuine match beats low impostor cohort (~0.05 mean) -> high z-score
+    sharp_cohort = np.linspace(0.0, 0.12, 20, dtype=np.float32)
+    z_real = as_norm_z(0.55, sharp_cohort, sharp_cohort)
+    assert z_real > 5.0
+
+    # Single-frame blurry hub gets dampened and marked unverified_single
+    adj_hub, unver = quality_adjust_match(0.71, q_lowres=True, g_lowres=True, n_face_hits=1, as_z=z_hub)
+    assert unver is True
+    assert adj_hub < 0.50
+
+
+def test_scene_fallback_rejects_upper_lateral_passby():
+    from atmcctv.core.scene import score_track_inside_atm
+
+    cfg = load_config()
+    # Walks rapidly across the upper half (max_y1=180/360=0.50 < 0.55, speed > 0.18)
+    t_pass = PersonTrack(
+        track_id=12,
+        source="person",
+        samples=[
+            TrackSample(0.0, np.array([50, 90, 120, 180], np.float32), np.zeros((17, 3), np.float32), 0.8, False),
+            TrackSample(1.0, np.array([250, 90, 320, 180], np.float32), np.zeros((17, 3), np.float32), 0.8, False),
+            TrackSample(2.0, np.array([450, 90, 520, 180], np.float32), np.zeros((17, 3), np.float32), 0.8, False),
+        ],
+    )
+    ok, _sc, reason, _m = score_track_inside_atm(t_pass, {}, {}, 640, 360, "fascia", cfg)
+    assert ok is False
+    assert "lateral" in reason
+
+

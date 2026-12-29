@@ -12,6 +12,44 @@ class NotEmbeddable(ValueError):
     pass
 
 
+def embed_with_norms(
+    registry,
+    aligned: list[np.ndarray],
+    *,
+    enhanced: list[bool],
+    searchable: list[bool],
+    batch: int = 32,
+    tta_flip: bool = True,
+) -> tuple[np.ndarray, list[float]]:
+    """Return (L2-normalised embeddings (N, 512), pre-norm feature magnitudes [N]).
+
+    AdaFace's pre-normalization magnitude acts as a zero-cost recognizability/sharpness proxy
+    (MagFace/QMagFace principle): blurry or heavily degraded faces have lower norms.
+    """
+    if len(aligned) != len(enhanced) or len(aligned) != len(searchable):
+        raise ValueError("aligned/enhanced/searchable length mismatch")
+    if any(enhanced):
+        raise NotEmbeddable("enhanced images must never be embedded or used for matching")
+    if not all(searchable):
+        raise NotEmbeddable("non-searchable faces (grade C, covered or low visibility) cannot be embedded")
+    if not aligned:
+        return np.zeros((0, 512), np.float32), []
+    m = registry.recognizer()
+    if tta_flip:
+        blobs = [m.preprocess(a) for a in aligned] + [m.preprocess(a[:, ::-1, :].copy()) for a in aligned]
+        outs = registry.run_batched(m.session, m.input_name, m.output_names, blobs, batch)
+        e_all = np.stack([np.asarray(o, np.float32).ravel() for o in outs])
+        n = len(aligned)
+        raw_sum = e_all[:n] + e_all[n:]
+        norms = (0.5 * np.linalg.norm(raw_sum, axis=1)).astype(np.float32)
+        return l2n(raw_sum), norms.tolist()
+    blobs = [m.preprocess(a) for a in aligned]
+    outs = registry.run_batched(m.session, m.input_name, m.output_names, blobs, batch)
+    e = np.stack([np.asarray(o, np.float32).ravel() for o in outs])
+    norms = np.linalg.norm(e, axis=1).astype(np.float32)
+    return l2n(e), norms.tolist()
+
+
 def embed(
     registry,
     aligned: list[np.ndarray],
@@ -21,25 +59,15 @@ def embed(
     batch: int = 32,
     tta_flip: bool = True,
 ) -> np.ndarray:
-    if len(aligned) != len(enhanced) or len(aligned) != len(searchable):
-        raise ValueError("aligned/enhanced/searchable length mismatch")
-    if any(enhanced):
-        raise NotEmbeddable("enhanced images must never be embedded or used for matching")
-    if not all(searchable):
-        raise NotEmbeddable("non-searchable faces (grade C, covered or low visibility) cannot be embedded")
-    if not aligned:
-        return np.zeros((0, 512), np.float32)
-    m = registry.recognizer()
-    if tta_flip:
-        blobs = [m.preprocess(a) for a in aligned] + [m.preprocess(a[:, ::-1, :].copy()) for a in aligned]
-        outs = registry.run_batched(m.session, m.input_name, m.output_names, blobs, batch)
-        e_all = np.stack([np.asarray(o, np.float32).ravel() for o in outs])
-        n = len(aligned)
-        return l2n(e_all[:n] + e_all[n:])
-    blobs = [m.preprocess(a) for a in aligned]
-    outs = registry.run_batched(m.session, m.input_name, m.output_names, blobs, batch)
-    e = np.stack([np.asarray(o, np.float32).ravel() for o in outs])
-    return l2n(e)
+    vecs, _norms = embed_with_norms(
+        registry,
+        aligned,
+        enhanced=enhanced,
+        searchable=searchable,
+        batch=batch,
+        tta_flip=tta_flip,
+    )
+    return vecs
 
 
 def l2n(x: np.ndarray) -> np.ndarray:
@@ -53,10 +81,15 @@ def l2n(x: np.ndarray) -> np.ndarray:
 
 
 def template(
-    embs: np.ndarray, totals: list[float], outlier_sim: float | None = 0.20
+    embs: np.ndarray,
+    totals: list[float],
+    outlier_sim: float | None = 0.20,
+    feat_norms: list[float] | None = None,
 ) -> tuple[np.ndarray, list[float]]:
-    """t = normalise(sum w_i e_i), w_i = (total_i/100)^2.
+    """t = normalise(sum w_i e_i), w_i = (total_i/100)^2 * norm_weight_i.
 
+    When `feat_norms` (pre-L2 AdaFace magnitudes) are provided, low-norm blurry frames are
+    automatically down-weighted so sharp frames dominate the track template.
     When at least 3 embeddings are given and `outlier_sim` is set, embeddings whose
     median cosine similarity to the other embeddings falls below `outlier_sim` are
     zero-weighted to guard against ID-switch contamination in crowded scenes.
@@ -64,6 +97,12 @@ def template(
     w = np.array([(t / 100.0) ** 2 for t in totals], np.float32)
     if len(embs) == 0:
         raise ValueError("no embeddings for template")
+    if feat_norms is not None and len(feat_norms) == len(embs):
+        fn = np.asarray(feat_norms, np.float32)
+        med_n = float(np.median(fn))
+        if med_n > 1e-6:
+            norm_w = np.clip(fn / med_n, 0.25, 1.50)
+            w = w * norm_w
     if outlier_sim is not None and len(embs) >= 3:
         e_norm = l2n(embs)
         sim = e_norm @ e_norm.T
