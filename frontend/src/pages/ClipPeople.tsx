@@ -11,6 +11,8 @@ interface ClipPeopleOut {
   case_id: string;
   orig_name: string;
   status: string;
+  scene_mode?: string | null;
+  has_atm_zone?: boolean;
   outside_filtered_count?: number;
   people: DetectedPerson[];
 }

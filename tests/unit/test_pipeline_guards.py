@@ -232,3 +232,126 @@ def test_scene_fallback_rejects_upper_lateral_passby():
     assert "lateral" in reason
 
 
+def test_parse_measures_rejects_hijab_and_hair_oval():
+    from atmcctv.core.quality import HAIR, HAT
+
+    # Simulate F270 (back of black hair) or F47 (hijab): HAIR/HAT dominate oval, minimal SKIN
+    mask = np.full((112, 112), HAIR, dtype=np.uint8)
+    mask[42:50, 42:52] = L_EYE  # hallucinated eye blob inside dark hair
+    mask[42:50, 62:72] = R_EYE
+    crop = np.full((112, 112, 3), 25, dtype=np.uint8)
+    lmk = _valid_lmk(offset_x=6.0, offset_y=6.0)
+    pm = parse_measures(mask, crop, lmk)
+    assert pm["oval_covered"] is True
+    assert pm["non_face"] is True
+
+    # Also test hat/hijab class
+    mask[:] = HAT
+    mask[45:55, 45:65] = SKIN
+    pm2 = parse_measures(mask, crop, lmk)
+    assert pm2["parse_unreliable"] is True or pm2["oval_covered"] is True
+
+
+def test_dedup_merges_overlapping_face_into_person():
+    # Mirrors T10024 (face, 224.8-291.2s) vs T21 (person, 222.8-243.8s) with sim=0.939
+    v = np.array([1.0, 0.0, 0.0], np.float32)
+    entries = [
+        {
+            "track_no": 21,
+            "source": "person",
+            "outside_zone": False,
+            "segments": [{"t_start": 222.8, "t_end": 243.8}],
+            "faces": [{"emb_key": "p21", "searchable": True, "grade": "B", "total": 70.0}],
+            "template_key": "t21",
+        },
+        {
+            "track_no": 10024,
+            "source": "face",
+            "outside_zone": False,
+            "segments": [{"t_start": 224.8, "t_end": 291.2}],
+            "faces": [{"emb_key": "f10024", "searchable": True, "grade": "B", "total": 68.0}],
+            "template_key": "t10024",
+        },
+    ]
+    out = dedup_tracks(entries, {"p21": v, "f10024": v, "t21": v, "t10024": v}, {})
+    assert len(out) == 1
+    assert out[0]["track_no"] == 21
+    assert 10024 in out[0]["merged_track_nos"]
+
+
+def test_dedup_blocks_long_gap_merge_t20_vs_t1():
+    # Mirrors T1 (0.0-8.6s) vs T20 (483.7-650.2s) — 475s gap must NEVER auto-merge.
+    v = np.array([1.0, 0.0, 0.0], np.float32)
+    entries = [
+        {
+            "track_no": 1,
+            "source": "person",
+            "outside_zone": False,
+            "segments": [{"t_start": 0.0, "t_end": 8.6}],
+            "faces": [{"emb_key": "f1", "searchable": True, "grade": "B", "total": 66.0}],
+            "template_key": "t1",
+        },
+        {
+            "track_no": 20,
+            "source": "person",
+            "outside_zone": False,
+            "segments": [{"t_start": 483.7, "t_end": 650.2}],
+            "faces": [{"emb_key": "f20", "searchable": True, "grade": "B", "total": 65.0}],
+            "template_key": "t20",
+        },
+    ]
+    out = dedup_tracks(entries, {"f1": v, "f20": v, "t1": v, "t20": v}, {})
+    assert len(out) == 2
+
+
+def test_dedup_osnet_512d_merges_no_face_fragments():
+    v_osnet = np.zeros(512, np.float32)
+    v_osnet[0] = 1.0
+    entries = [
+        {"track_no": 1, "source": "person", "outside_zone": False, "segments": [{"t_start": 0.0, "t_end": 5.0}], "faces": [], "template_key": None},
+        {"track_no": 2, "source": "person", "outside_zone": False, "segments": [{"t_start": 8.0, "t_end": 14.0}], "faces": [], "template_key": None},
+    ]
+    out = dedup_tracks(entries, {}, {1: v_osnet, 2: v_osnet})
+    assert len(out) == 1
+    assert 2 in out[0]["merged_track_nos"]
+
+
+def test_dwell_zone_and_static_bg_filter():
+    from atmcctv.core.scene import build_dwell_zone, is_static_object_against_bg, score_track_inside_atm
+
+    cfg = load_config()
+    # Two people standing steadily near bottom-center (ATM floor zone)
+    dwell_tracks = [
+        PersonTrack(
+            track_id=1,
+            source="person",
+            samples=[
+                TrackSample(t * 0.5, np.array([250, 140, 390, 340], np.float32), np.zeros((17, 3), np.float32), 0.9, False)
+                for t in range(12)
+            ],
+        )
+    ]
+    dz = build_dwell_zone(dwell_tracks, 640, 360)
+    assert dz is not None
+
+    # Passerby in top-left corner far from dwell zone
+    passer = PersonTrack(
+        track_id=2,
+        source="person",
+        samples=[
+            TrackSample(t * 0.5, np.array([10, 80, 70, 200], np.float32), np.zeros((17, 3), np.float32), 0.7, False)
+            for t in range(6)
+        ],
+    )
+    ok_p, _s, _r, mode = score_track_inside_atm(passer, {"dwell_zone": dz}, {}, 640, 360, "fascia", cfg)
+    assert ok_p is False and mode == "dwell_zone"
+
+    # Static background check: poster identical to median bg rejected, person with diff kept
+    rng = np.random.default_rng(0)
+    bg = rng.integers(50, 200, (360, 640, 3), dtype=np.uint8)
+    assert is_static_object_against_bg(bg[100:250, 100:180].copy(), bg, (100, 100, 180, 250)) is True
+    person_crop = np.full((150, 80, 3), 240, dtype=np.uint8)
+    assert is_static_object_against_bg(person_crop, bg, (100, 100, 180, 250)) is False
+
+
+

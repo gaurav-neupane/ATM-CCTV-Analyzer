@@ -15,6 +15,30 @@ import numpy as np
 from . import embed as emb
 
 
+def osnet_descriptor(img_bgr: np.ndarray | None, session) -> np.ndarray | None:
+    """Extract L2-normalised 512-d OSNet-x1.0 person Re-ID embedding via ONNX Runtime.
+
+    Invariant to ATM backlighting, white-balance shifts and IR — replaces coarse HSV histograms
+    when `osnet_x1_0_msmt17.onnx` / `osnet_x1_0.onnx` is present in ATMCCTV_MODELS_DIR.
+    """
+    if img_bgr is None or session is None or img_bgr.size == 0:
+        return None
+    try:
+        rgb = cv2.cvtColor(cv2.resize(img_bgr, (128, 256), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        x = rgb.astype(np.float32) / 255.0
+        mean = np.array([0.485, 0.456, 0.406], np.float32)
+        std = np.array([0.229, 0.224, 0.225], np.float32)
+        x = ((x - mean) / std).transpose(2, 0, 1)[None, ...]
+        inp = session.get_inputs()[0]
+        if "float16" in str(inp.type).lower():
+            x = x.astype(np.float16)
+        vec = np.asarray(session.run(None, {inp.name: x})[0], np.float32).ravel()
+        n = float(np.linalg.norm(vec))
+        return (vec / n).astype(np.float32) if n > 0 else None
+    except Exception:
+        return None
+
+
 def body_descriptor(img_bgr: np.ndarray | None) -> np.ndarray | None:
     """Compute a fast, L2-normalised upper+lower clothing HSV histogram descriptor."""
     if img_bgr is None or img_bgr.size == 0:
@@ -120,26 +144,22 @@ def dedup_tracks(
     face_override_sim: float = 0.68,
     possible_dup_sim: float = 0.35,
     max_overlap_s: float = 1.0,
+    max_merge_gap_s: float = 45.0,
+    max_merge_gap_high_q_s: float = 180.0,
     max_faces: int = 5,
 ) -> list[dict[str, Any]]:
     """Merge duplicate appearances of the same person inside ONE clip.
 
     Rules:
-      - Hard time-overlap guard: never merge tracks overlapping > `max_overlap_s`
-        (checked complete-link against every member already in the target group).
+      - Hard time-overlap guard for person<->person pairs: never merge overlapping > `max_overlap_s`.
+      - Exception for face<->person pairs: a standalone `source='face'` track overlapping a
+        `source='person'` track IS allowed to merge into it when face similarity confirms identity.
+      - Hard max-gap guard: refuse to stitch unrelated tracks separated by minutes
+        (`> max_merge_gap_s`, or `> max_merge_gap_high_q_s` even for high-quality faces).
       - Hard clothing-conflict veto: if both tracks have a valid body descriptor and
-        `body_sim < body_conflict_sim`, NEVER auto-merge (stops white vs red false merges)
-        unless both tracks have high-quality Grade A/B faces with `face_sim >= 0.65`.
-      - Quality-aware face threshold:
-          * Grade A/B pair: auto-merge if `face_sim >= face_sim_auto` (no clothing conflict).
-          * Grade C / low-res pair: auto-merge if `face_sim >= face_sim_low_q` (no conflict)
-            OR (`face_sim >= face_sim_auto` AND `body_sim >= 0.72`).
-      - Strong clothing match: auto-merge if `body_sim >= body_sim_auto` AND
-        (no face embedding on at least one side OR `face_sim >= face_sim_min`).
-      - Short-gap same-spot merge: if `gap <= 10 s`, bbox IoU >= 0.45,
-        `body_sim >= 0.72`, and (`face_sim is None` OR `face_sim >= 0.25`).
-      - Borderline matches are kept separate and flagged in `possible_duplicates`.
-      - Outside-zone tracks are passed through untouched (never merged into inside tracks).
+        `body_sim < body_conflict_sim`, NEVER auto-merge unless both have Grade A/B faces >= `face_override_sim`.
+      - OSNet 512-d vectors safely auto-merge `person_no_face` fragments when `sim >= 0.78` and `gap <= 20 s`.
+        Legacy 68-d HSV histograms NEVER auto-merge on clothing alone.
     """
     inside_idxs = [i for i, e in enumerate(entries) if not e.get("outside_zone")]
     outside_entries = [e for e in entries if e.get("outside_zone")]
@@ -176,41 +196,66 @@ def dedup_tracks(
         bi = body_descs.get(ti)
         qi = _has_quality_face(ei)
         segs_i = ei.get("segments") or []
+        src_i = str(ei.get("source", "person"))
         for jj in range(ii + 1, len(inside_idxs)):
             j = inside_idxs[jj]
             ej = entries[j]
             tj = int(ej["track_no"])
             qj = _has_quality_face(ej)
             segs_j = ej.get("segments") or []
-            if segments_overlap_s(segs_i, segs_j) > max_overlap_s:
+            src_j = str(ej.get("source", "person"))
+            is_face_person = {src_i, src_j} == {"face", "person"}
+            ov_s = segments_overlap_s(segs_i, segs_j)
+            gap_s = _min_gap_s(segs_i, segs_j)
+            if (not is_face_person) and ov_s > max_overlap_s:
                 continue
 
             f_sim = _max_face_sim(face_vecs[i], face_vecs[j])
-            b_sim = body_similarity(bi, body_descs.get(tj))
-            gap_s = _min_gap_s(segs_i, segs_j)
+            bj = body_descs.get(tj)
+            is_learned_reid = (bi is not None and bj is not None and len(bi) >= 256 and len(bj) == len(bi))
+            b_sim = body_similarity(bi, bj) if (bi is not None and bj is not None and len(bi) == len(bj)) else None
             spot_iou = _box_iou(ei.get("ref_bbox"), ej.get("ref_bbox"))
+
+            # Special fast-path: overlapping standalone `face` track belonging to a `person` track.
+            if is_face_person and ov_s > max_overlap_s:
+                if f_sim is not None and f_sim >= 0.50:
+                    pairs.append((2.0 + float(f_sim), i, j, f_sim, b_sim, True))
+                continue
+
+            # Hard max-gap guard: prevent stitching unrelated strangers separated by minutes (e.g. T20 vs T1).
+            both_high_q = qi and qj
+            if gap_s > max_merge_gap_high_q_s:
+                continue
+            if gap_s > max_merge_gap_s and not (
+                both_high_q and f_sim is not None and f_sim >= 0.58 and (b_sim is None or b_sim >= body_conflict_sim)
+            ):
+                continue
 
             # Clothing-conflict veto: stop different-outfit false merges on noisy/angled CCTV faces.
             clothing_conflict = (b_sim is not None) and (b_sim < body_conflict_sim)
-            if clothing_conflict and not (qi and qj and f_sim is not None and f_sim >= face_override_sim):
+            if clothing_conflict and not (both_high_q and f_sim is not None and f_sim >= face_override_sim):
                 if f_sim is not None and f_sim >= possible_dup_sim:
                     possible_dups[i].append({"track_no": tj, "face_sim": round(f_sim, 3), "body_sim": round(b_sim, 3), "reason": "clothing_conflict"})
                     possible_dups[j].append({"track_no": ti, "face_sim": round(f_sim, 3), "body_sim": round(b_sim, 3), "reason": "clothing_conflict"})
                 continue
 
-            both_high_q = qi and qj
             strong_face = (f_sim is not None) and (
                 (both_high_q and f_sim >= face_sim_auto)
                 or ((not both_high_q) and f_sim >= face_sim_low_q)
                 or ((not both_high_q) and f_sim >= face_sim_auto and b_sim is not None and b_sim >= 0.75)
             )
-            # NEVER auto-merge on clothing alone without a corroborating face match (HSV washes out under IR/backlight).
-            strong_body = (
-                (b_sim is not None)
+            # Learned OSNet 512-d Re-ID can safely merge `person_no_face` fragments;
+            # legacy 68-d HSV histograms NEVER auto-merge on clothing alone.
+            strong_reid_only = is_learned_reid and (b_sim is not None) and (b_sim >= 0.78) and (gap_s <= 20.0) and (
+                f_sim is None or f_sim >= face_sim_min
+            )
+            strong_body = strong_reid_only or (
+                (not is_learned_reid)
+                and (b_sim is not None)
                 and (b_sim >= body_sim_auto)
                 and (f_sim is not None and f_sim >= face_sim_min)
             )
-            clothing_only_match = (b_sim is not None) and (b_sim >= body_sim_auto) and (f_sim is None)
+            clothing_only_match = (not is_learned_reid) and (b_sim is not None) and (b_sim >= body_sim_auto) and (f_sim is None)
             same_spot = (
                 gap_s <= 10.0
                 and spot_iou >= 0.45
@@ -227,7 +272,7 @@ def dedup_tracks(
                 possible_dups[i].append({"track_no": tj, "face_sim": round(f_sim, 3)})
                 possible_dups[j].append({"track_no": ti, "face_sim": round(f_sim, 3)})
 
-    # Complete-link greedy merge (highest confidence first, never chain two overlapping tracks).
+    # Complete-link greedy merge (highest confidence first, never chain two overlapping person tracks).
     pairs.sort(key=lambda x: -x[0])
     group_of = {i: i for i in inside_idxs}
     members: dict[int, list[int]] = {i: [i] for i in inside_idxs}
@@ -237,11 +282,15 @@ def dedup_tracks(
         if gi == gj:
             continue
         mi, mj = members[gi], members[gj]
-        # Verify NO temporal overlap between ANY pair across the two groups.
+        # Allow face<->person overlap; block person<->person overlap > max_overlap_s.
         conflict = False
         for a in mi:
             sa = entries[a].get("segments") or []
+            src_a = str(entries[a].get("source", "person"))
             for b in mj:
+                src_b = str(entries[b].get("source", "person"))
+                if {src_a, src_b} == {"face", "person"}:
+                    continue
                 if segments_overlap_s(sa, entries[b].get("segments") or []) > max_overlap_s:
                     conflict = True
                     break
@@ -270,6 +319,7 @@ def dedup_tracks(
         canon_i = max(
             member_idxs,
             key=lambda i: (
+                1 if str(entries[i].get("source", "person")) == "person" else 0,
                 sum(1 for f in entries[i].get("faces", []) if f.get("searchable")),
                 max((float(f.get("total", 0.0)) for f in entries[i].get("faces", [])), default=0.0),
                 1 if entries[i].get("body_file") else 0,
@@ -302,7 +352,7 @@ def dedup_tracks(
             emb_arrays[t_key] = t_vec.astype(np.float32)
             canon["template_key"] = t_key
 
-        for field in ("body_file", "body_frame_file", "head_file", "head_frame_file"):
+        for field in ("body_file", "body_frame_file", "head_file", "head_frame_file", "arc_template_key"):
             if not canon.get(field):
                 for i in member_idxs:
                     if entries[i].get(field):

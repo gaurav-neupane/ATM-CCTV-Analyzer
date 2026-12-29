@@ -352,6 +352,30 @@ class ModelRegistry:
 
         return self._get("yolo_world", _load)
 
+    def reid_osnet(self):
+        """Optional OSNet-x1.0 ONNX session for intra-video person Re-ID (falls back to HSV if missing)."""
+        def _load():
+            import onnxruntime as ort
+
+            for fname in (
+                "osnet_ain_x1_0_msmt17.onnx",
+                "osnet_x1_0_msmt17.onnx",
+                "osnet_x1_0.onnx",
+                "osnet_x0_25_msmt17.onnx",
+            ):
+                p = self.mdir / fname
+                if p.exists():
+                    s = ort.InferenceSession(
+                        str(p), sess_options=self._ort_session_options(), providers=self._ort_providers()
+                    )
+                    self.providers["reid_osnet"] = s.get_providers()[0]
+                    self.files["reid_osnet"] = p.name
+                    log.info("loaded OSNet Re-ID model %s (%s)", p.name, self.providers["reid_osnet"])
+                    return s
+            return None
+
+        return self._get("reid_osnet", _load)
+
     def warmup(self) -> None:
         dummy = np.zeros((640, 640, 3), np.uint8)
         self.person_pose().predict(dummy, quantize=self.precision, verbose=False, device=self.device)

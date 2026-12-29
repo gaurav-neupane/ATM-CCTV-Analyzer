@@ -34,12 +34,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from atmcctv.core import embed as emb  # noqa: E402
-from atmcctv.core.body_reid import body_descriptor, dedup_tracks  # noqa: E402
+from atmcctv.core.body_reid import body_descriptor, dedup_tracks, osnet_descriptor  # noqa: E402
 from atmcctv.core.faces import dense_pass  # noqa: E402
 from atmcctv.core.persons import coarse_pass, load_tracks, save_tracks  # noqa: E402
 from atmcctv.core.quality import prefilter, score_faces  # noqa: E402
 from atmcctv.core.registry import ModelRegistry  # noqa: E402
-from atmcctv.core.scene import detect_scene_anchors, score_track_inside_atm  # noqa: E402
+from atmcctv.core.scene import (  # noqa: E402
+    build_dwell_zone,
+    build_median_frame,
+    detect_scene_anchors,
+    is_static_object_against_bg,
+    score_track_inside_atm,
+)
 from atmcctv.core.select import select_best  # noqa: E402
 from atmcctv.media.probe import FrameSource  # noqa: E402
 from atmcctv.settings import get_config  # noqa: E402
@@ -165,6 +171,7 @@ class RemoteWorker:
 
         self.progress(job_id, 0.05, "detecting ATM & door anchors on Colab GPU", force=True)
         with FrameSource(video_path, rot) as src:
+            median_frame = build_median_frame(src, int((self.cfg.get("scene") or {}).get("median_samples", 7)))
             anchors = detect_scene_anchors(src, self.registry, self.cfg) if not (rois.get("atm_zone") and len(rois["atm_zone"]) >= 3) else {
                 "mode": "atm_zone_polygon",
                 "atm_box": None,
@@ -182,6 +189,35 @@ class RemoteWorker:
                 focus=None,  # journal-free: always scan full clip
                 capture={},
             )
+            # Median-background static object filter (kills posters, trash bins, chairs & reflections).
+            if median_frame is not None:
+                filtered_tracks = []
+                n_bg_obj = 0
+                for t in tracks:
+                    if t.source == "person" and t.samples:
+                        best_s = max(t.samples, key=lambda s: float((s.bbox[2] - s.bbox[0]) * (s.bbox[3] - s.bbox[1])))
+                        fr = src.get(best_s.pts)
+                        if fr is not None:
+                            H, W = fr.shape[:2]
+                            bx0, by0, bx1, by1 = [max(0, int(v)) for v in best_s.bbox]
+                            bx1, by1 = min(W, bx1), min(H, by1)
+                            if is_static_object_against_bg(fr[by0:by1, bx0:bx1], median_frame, (bx0, by0, bx1, by1)):
+                                n_bg_obj += 1
+                                continue
+                    filtered_tracks.append(t)
+                if n_bg_obj:
+                    log.info("Median-bg object filter dropped %d static non-person tracks", n_bg_obj)
+                    meta = dict(meta or {})
+                    meta["ghost_tracks_dropped"] = int(meta.get("ghost_tracks_dropped", 0)) + n_bg_obj
+                tracks = filtered_tracks
+            # Automatic dwell-cluster ATM zone fallback when neither polygon nor door_box exists.
+            if not (rois.get("atm_zone") and len(rois["atm_zone"]) >= 3) and not anchors.get("door_box"):
+                dz = build_dwell_zone(tracks, int(src.width), int(src.height))
+                if dz:
+                    anchors = dict(anchors)
+                    anchors["dwell_zone"] = dz
+                    if not anchors.get("atm_box"):
+                        anchors["mode"] = "dwell_zone"
             zone_flags = self._classify_inside_atm(tracks, anchors, rois, int(src.width), int(src.height), cam)
 
         meta = dict(meta or {})
@@ -651,7 +687,14 @@ class RemoteWorker:
                     if round(sf.obs.pts, 3) not in seen_pts:
                         show.append(sf)
                         seen_pts.add(round(sf.obs.pts, 3))
+                # Preview rescue for backlit/dark real faces (like T118/T123/T134): if SCRFD caught valid
+                # geometry that wasn't oval-covered hair/hijab, keep top-1 as non-matchable preview.
+                if not show and scored:
+                    non_covered = [sf for sf in scored if not (sf.parse or {}).get("oval_covered", False)]
+                    if non_covered:
+                        show = [max(non_covered, key=lambda sf: (float(sf.obs.det_conf), float(sf.q.total)))]
 
+                reid_sess = self.registry.reid_osnet() if hasattr(self.registry, "reid_osnet") else None
                 body_arc = None
                 body_frame_arc = None
                 frame_pts = None
@@ -662,7 +705,9 @@ class RemoteWorker:
                     body_arc = f"body/t{pt.track_id}.jpg"
                     zf.writestr(body_arc, _encode_jpg(bc))
                     frame_pts = b_pts
-                    bd = body_descriptor(bc)
+                    bd = osnet_descriptor(bc, reid_sess) if reid_sess is not None else None
+                    if bd is None:
+                        bd = body_descriptor(bc)
                     if bd is not None:
                         body_descs[pt.track_id] = bd
                 if bf is not None:
@@ -694,11 +739,13 @@ class RemoteWorker:
                 vecs = None
                 feat_norms: list[float] = []
                 tmpl_key = None
+                arc_tmpl_key = None
                 weights: list[float] = []
                 if embed_targets:
+                    aligned_list = [sf.obs.aligned for sf in embed_targets]
                     vecs, feat_norms = emb.embed_with_norms(
                         self.registry,
-                        [sf.obs.aligned for sf in embed_targets],
+                        aligned_list,
                         enhanced=[False] * len(embed_targets),
                         searchable=[True] * len(embed_targets),
                         batch=int(self.cfg.dense.batch),
@@ -710,6 +757,12 @@ class RemoteWorker:
                     )
                     tmpl_key = f"t{pt.track_id}_tmpl"
                     emb_arrays[tmpl_key] = tmpl.astype(np.float32)
+                    # Optional ArcFace ResNet second opinion (only <=5 faces/track; graceful None if unavailable).
+                    arc_vecs = emb.embed_arcface(self.registry, aligned_list, batch=int(self.cfg.dense.batch))
+                    if arc_vecs is not None and len(arc_vecs):
+                        arc_tmpl, _ = emb.template(arc_vecs, [sf.q.total for sf in embed_targets], feat_norms=feat_norms)
+                        arc_tmpl_key = f"t{pt.track_id}_arc_tmpl"
+                        emb_arrays[arc_tmpl_key] = arc_tmpl.astype(np.float32)
 
                 pick_idx = {id(sf): k for k, sf in enumerate(embed_targets)}
                 faces_out: list[dict[str, Any]] = []
@@ -758,11 +811,16 @@ class RemoteWorker:
                     )
 
                 segs = [{"t_start": round(float(pt.t_start), 2), "t_end": round(float(pt.t_end), 2)}]
-                fallback_note = (
-                    "Face too small (broad head & body crop saved)"
-                    if len(scored) > 0
-                    else "No clear face visible (broad head & body crop saved)"
-                )
+                n_oval_cov = sum(1 for sf in scored if (sf.parse or {}).get("oval_covered", False))
+                n_non_face = sum(1 for sf in scored if "NON_FACE" in sf.q.flags)
+                if not scored:
+                    fallback_note = "No face detected (head & body crop saved)"
+                elif n_oval_cov >= len(scored) * 0.7:
+                    fallback_note = f"Covered / hair only ({n_oval_cov}/{len(scored)} frames rejected)"
+                elif n_non_face == len(scored):
+                    fallback_note = f"Non-face texture rejected ({n_non_face} frames)"
+                else:
+                    fallback_note = f"Backlit / low-quality ({len(scored)} frames scored)"
                 ref_bbox = (
                     [round(float(v), 4) for v in np.median(np.stack([s.bbox for s in pt.samples]), axis=0)]
                     if pt.samples
@@ -771,6 +829,7 @@ class RemoteWorker:
                 track_entries.append(
                     {
                         "track_no": pt.track_id,
+                        "source": pt.source,
                         "face_visible_frac": stats.face_visible_frac,
                         "body_file": body_arc,
                         "body_frame_file": body_frame_arc,
@@ -788,6 +847,7 @@ class RemoteWorker:
                             "searchable": len(matchable_scored),
                             "low_quality_query": low_quality_emb,
                             "match_status": match_status,
+                            "flip_consistency_mean": round(float(np.mean(feat_norms)), 3) if feat_norms else None,
                             "feat_norm_mean": round(float(np.mean(feat_norms)), 3) if feat_norms else None,
                             "frame_pts": round(float(frame_pts), 3) if frame_pts is not None else None,
                             "outside_zone": False,
@@ -797,18 +857,19 @@ class RemoteWorker:
                                 None
                                 if embed_targets
                                 else (
-                                    "Face visible only briefly/blurry or angled (not face-matchable)"
+                                    "Backlit / partial face preview only (not face-matchable)"
                                     if show
                                     else fallback_note
                                 )
                             ),
                         },
                         "template_key": tmpl_key,
+                        "arc_template_key": arc_tmpl_key,
                         "faces": faces_out,
                     }
                 )
 
-            # 3) Intra-video 2-signal (Face + Body/Clothing) deduplication with time-overlap guard.
+            # 3) Intra-video 2-signal (Face + OSNet/HSV) deduplication with face<->person & max-gap guards.
             dcfg = self.cfg.get("dedup") or {}
             before_n = len(track_entries)
             track_entries = dedup_tracks(
@@ -823,6 +884,8 @@ class RemoteWorker:
                 face_override_sim=float(dcfg.get("face_override_sim", 0.65)),
                 possible_dup_sim=float(dcfg.get("possible_dup_sim", 0.32)),
                 max_overlap_s=float(dcfg.get("max_overlap_s", 1.0)),
+                max_merge_gap_s=float(dcfg.get("max_merge_gap_s", 45.0)),
+                max_merge_gap_high_q_s=float(dcfg.get("max_merge_gap_high_q_s", 180.0)),
                 max_faces=max_show,
             )
             if len(track_entries) < before_n:

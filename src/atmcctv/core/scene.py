@@ -159,6 +159,72 @@ def _track_points(track, W: int, H: int) -> list[tuple[float, float, float]]:
     return pts
 
 
+def is_static_object_against_bg(
+    crop_bgr: np.ndarray | None,
+    median_frame: np.ndarray | None,
+    box_xyxy,
+    diff_thresh: float = 10.0,
+    zncc_thresh: float = 0.85,
+) -> bool:
+    """Return True when a track crop looks virtually identical to the empty median background
+    (rejects posters, trash bins, chairs, shadows & ATM reflections even if detected intermittently)."""
+    if crop_bgr is None or median_frame is None or crop_bgr.size == 0 or median_frame.size == 0:
+        return False
+    import cv2
+
+    H, W = median_frame.shape[:2]
+    x0, y0, x1, y1 = [int(round(float(v))) for v in box_xyxy[:4]]
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return False
+    bg_crop = median_frame[y0:y1, x0:x1]
+    if bg_crop.size == 0:
+        return False
+    a = cv2.resize(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY), (48, 96)).astype(np.float32)
+    b = cv2.resize(cv2.cvtColor(bg_crop, cv2.COLOR_BGR2GRAY), (48, 96)).astype(np.float32)
+    diff = float(np.mean(np.abs(a - b)))
+    a0, b0 = a - a.mean(), b - b.mean()
+    den = float(np.sqrt(np.sum(a0 * a0) * np.sum(b0 * b0))) + 1e-6
+    zncc = float(np.sum(a0 * b0) / den)
+    return diff < diff_thresh and zncc > zncc_thresh
+
+
+def build_dwell_zone(tracks: list, W: int, H: int, min_dwell_s: float = 2.5, max_speed: float = 0.10) -> list[float] | None:
+    """Infer an automatic ATM interaction floor zone from where people actually stand still.
+
+    Works on any camera angle (overhead, fisheye, lobby, fascia) with zero door-detection reliance.
+    Returns normalised [x0, y0, x1, y1] or None when there is insufficient dwell data.
+    """
+    if not tracks or W <= 0 or H <= 0:
+        return None
+    dwell_pts: list[tuple[float, float]] = []
+    for t in tracks:
+        if getattr(t, "source", "person") != "person":
+            continue
+        dur = max(0.0, float(t.t_end - t.t_start))
+        if dur < min_dwell_s or len(t.samples) < 3:
+            continue
+        pts = _track_points(t, W, H)
+        xs = [p[1] for p in pts]
+        ys = [p[2] for p in pts]
+        speed = (max(xs) - min(xs)) / max(0.1, dur)
+        if speed <= max_speed and max(ys) >= 0.40:
+            dwell_pts.extend((p[1], p[2]) for p in pts)
+    if len(dwell_pts) < 10:
+        return None
+    arr = np.asarray(dwell_pts, np.float32)
+    x0, y0 = np.percentile(arr, 10, axis=0)
+    x1, y1 = np.percentile(arr, 90, axis=0)
+    pad_x = max(0.10, 0.25 * float(x1 - x0))
+    pad_y = max(0.10, 0.25 * float(y1 - y0))
+    return [
+        round(max(0.0, float(x0 - pad_x)), 4),
+        round(max(0.0, float(y0 - pad_y)), 4),
+        round(min(1.0, float(x1 + pad_x)), 4),
+        round(min(1.0, float(y1 + pad_y)), 4),
+    ]
+
+
 def score_track_inside_atm(
     track,
     anchors: dict[str, Any] | None,
@@ -251,6 +317,15 @@ def score_track_inside_atm(
         ok = score >= thr or (track.source == "face" and max_iod >= 25.0)
         reason = f"outside ATM proximity (score={score:.2f}, d={min_d:.2f})" if not ok else f"near ATM (score={score:.2f})"
         return ok, round(score, 4), reason, "atm_proximity"
+
+    # 3b. Mode B2 — Automatic dwell-cluster ATM zone (camera-angle independent; solves 0% door detection).
+    dwell_zone = anchors.get("dwell_zone")
+    if dwell_zone and len(dwell_zone) == 4:
+        in_dz = sum(1 for _t, nx, ny in pts if _in_box(nx, ny, dwell_zone, pad=0.0)) / max(1, len(pts))
+        if in_dz == 0.0 and track.source == "person":
+            return False, 0.15, "outside auto-dwell ATM zone", "dwell_zone"
+        if in_dz >= 0.25 and dur >= 1.5:
+            return True, round(min(1.0, 0.55 + 0.45 * in_dz), 4), f"inside auto-dwell ATM zone ({in_dz:.0%})", "dwell_zone"
 
     # 4. Mode C — Fascia / no-anchor fallback (relative height + face IOD + dwell + speed).
     key = "min_person_h_frac_lobby" if cam == "lobby" else "min_person_h_frac_fascia"

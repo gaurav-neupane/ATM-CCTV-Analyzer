@@ -428,6 +428,16 @@ def _ingest_index_bundle(s, job: Job, zf: zipfile.ZipFile, manifest: dict[str, A
             tmpl_vecs_to_add[track.id] = tv
             track.indexed = True
             n_tmpls += 1
+        # Store optional ArcFace ResNet second-opinion template beside track crops (no DB schema change).
+        arc_key = te.get("arc_template_key")
+        if embs is not None and arc_key and arc_key in embs and stored_face_ids:
+            av = embs[arc_key].astype(np.float32)
+            adir = paths.clip_dir(clip.case_id, clip.id) / "tracks" / str(track.track_no)
+            adir.mkdir(parents=True, exist_ok=True)
+            ap = adir / "arc_tmpl.npy"
+            np.save(ap, av)
+            stats["arcface_path"] = paths.rel(ap)
+            track.stats_json = stats
         s.add(track)
 
     clip.status = "indexed"

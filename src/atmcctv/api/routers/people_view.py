@@ -96,11 +96,18 @@ def clip_detected_people(
     n_outside = sum(1 for p in people if p["outside_zone"])
     if not include_outside:
         people = [p for p in people if not p["outside_zone"]]
+    from ...db.models import Atm
+
+    atm = s.get(Atm, clip.atm_id) if clip.atm_id else None
+    has_atm_zone = bool(atm and (atm.rois_json or {}).get("atm_zone") and len((atm.rois_json or {})["atm_zone"]) >= 3)
+    scene_mode = ((clip.tracks_meta_json or {}).get("scene") or {}).get("mode")
     return {
         "clip_id": clip.id,
         "case_id": clip.case_id,
         "orig_name": clip.orig_name,
         "status": clip.status,
+        "scene_mode": scene_mode,
+        "has_atm_zone": has_atm_zone,
         "outside_filtered_count": n_outside,
         "people": people,
     }
@@ -229,6 +236,19 @@ def match_track_in_db(track_id: int, u: User = Depends(viewer), s: Session = Dep
     q_cohort = (cohort_mat @ q_norm) if cohort_mat is not None else np.empty(0, np.float32)
     q_lowres = bool((tr.stats_json or {}).get("low_quality_query", False))
 
+    def _load_arc(track_obj: Track) -> np.ndarray | None:
+        ap = paths.absp((track_obj.stats_json or {}).get("arcface_path"))
+        if not ap or not ap.exists():
+            return None
+        try:
+            v = np.load(ap).astype(np.float32).ravel()
+            n = float(np.linalg.norm(v))
+            return (v / n) if n > 0 else None
+        except Exception:
+            return None
+
+    q_arc = _load_arc(tr)
+
     # Exclude the query track itself so results show other appearances across videos/cases.
     ranked = [
         (tid, r)
@@ -285,6 +305,16 @@ def match_track_in_db(track_id: int, u: User = Depends(viewer), s: Session = Dep
             top2_mean=r.get("top2_mean"),
             as_z=as_z,
         )
+        # Dual-backbone consensus: when both tracks have ArcFace templates, require cross-model agreement.
+        arc_sim = None
+        if q_arc is not None:
+            g_arc = _load_arc(mtr)
+            if g_arc is not None and g_arc.shape == q_arc.shape:
+                arc_sim = round(float(np.dot(q_arc, g_arc)), 4)
+                adj_score = round(
+                    0.55 * adj_score + 0.45 * arc_sim if arc_sim >= 0.25 else min(adj_score, arc_sim + 0.10),
+                    4,
+                )
         band = band_of(adj_score, bands) or "low"
         if unverified_single and band == "strong":
             band = "possible"
@@ -301,6 +331,7 @@ def match_track_in_db(track_id: int, u: User = Depends(viewer), s: Session = Dep
                 "same_case": mclip.case_id == clip.case_id,
                 "score": round(adj_score, 4),
                 "raw_score": round(raw_score, 4),
+                "arcface_sim": arc_sim,
                 "as_norm_z": as_z,
                 "unverified_single": unverified_single,
                 "band": band,

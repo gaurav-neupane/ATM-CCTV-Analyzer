@@ -137,7 +137,9 @@ dedup:
   body_conflict_sim: 0.62    # hard veto: never auto-merge tracks with clearly different clothing
   face_override_sim: 0.65    # Grade A/B face sim needed to override a clothing-conflict veto
   possible_dup_sim: 0.32     # borderline range flagged in UI as possible duplicate
-  max_overlap_s: 1.0         # hard guard: never merge tracks coexisting longer than this
+  max_overlap_s: 1.0         # hard guard: never merge overlapping person<->person tracks
+  max_merge_gap_s: 45.0      # refuse to stitch unrelated tracks separated by minutes (e.g. T20 vs T1)
+  max_merge_gap_high_q_s: 180.0
 
 quality:
   weights: {fiqa: 0.30, sharpness: 0.15, pose: 0.15, illumination: 0.10, occlusion: 0.15, resolution: 0.15}

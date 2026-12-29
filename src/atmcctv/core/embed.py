@@ -40,14 +40,49 @@ def embed_with_norms(
         outs = registry.run_batched(m.session, m.input_name, m.output_names, blobs, batch)
         e_all = np.stack([np.asarray(o, np.float32).ravel() for o in outs])
         n = len(aligned)
-        raw_sum = e_all[:n] + e_all[n:]
-        norms = (0.5 * np.linalg.norm(raw_sum, axis=1)).astype(np.float32)
-        return l2n(raw_sum), norms.tolist()
+        e_orig = l2n(e_all[:n])
+        e_flip = l2n(e_all[n:])
+        # Note: uniface.AdaFace outputs already L2-normalised vectors (||e|| == 1.0), so
+        # flip_consistency = dot(e_orig, e_flip) is the true symmetry/clarity reliability signal.
+        flip_sim = np.sum(e_orig * e_flip, axis=1).astype(np.float32)
+        return l2n(e_orig + e_flip), flip_sim.tolist()
     blobs = [m.preprocess(a) for a in aligned]
     outs = registry.run_batched(m.session, m.input_name, m.output_names, blobs, batch)
     e = np.stack([np.asarray(o, np.float32).ravel() for o in outs])
     norms = np.linalg.norm(e, axis=1).astype(np.float32)
     return l2n(e), norms.tolist()
+
+
+def embed_arcface(
+    registry,
+    aligned: list[np.ndarray],
+    *,
+    batch: int = 32,
+    tta_flip: bool = True,
+) -> np.ndarray | None:
+    """Optional ArcFace ResNet second-opinion embeddings (different backbone/recipe from AdaFace).
+
+    Returns unit-normalised (N, 512) float32 array, or None if ArcFace cannot be loaded offline.
+    """
+    if not aligned:
+        return None
+    try:
+        m = registry.arcface()
+    except Exception:
+        return None
+    try:
+        if tta_flip:
+            blobs = [m.preprocess(a) for a in aligned] + [m.preprocess(a[:, ::-1, :].copy()) for a in aligned]
+            outs = registry.run_batched(m.session, m.input_name, m.output_names, blobs, batch)
+            e_all = np.stack([np.asarray(o, np.float32).ravel() for o in outs])
+            n = len(aligned)
+            return l2n(l2n(e_all[:n]) + l2n(e_all[n:]))
+        blobs = [m.preprocess(a) for a in aligned]
+        outs = registry.run_batched(m.session, m.input_name, m.output_names, blobs, batch)
+        e = np.stack([np.asarray(o, np.float32).ravel() for o in outs])
+        return l2n(e)
+    except Exception:
+        return None
 
 
 def embed(

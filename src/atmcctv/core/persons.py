@@ -499,13 +499,16 @@ def _link_faces(persons: list[PersonTrack], faces: list[PersonTrack]) -> list[Pe
             cx, cy = (fs.bbox[0] + fs.bbox[2]) / 2, (fs.bbox[1] + fs.bbox[3]) / 2
             for p, s in cands:
                 b = s.bbox
-                if b[0] <= cx <= b[2] and b[1] <= cy <= b[3]:
-                    if cy > b[1] + 0.55 * (b[3] - b[1]):
+                bh = max(1.0, float(b[3] - b[1]))
+                bw = max(1.0, float(b[2] - b[0]))
+                # Allow generous 20% top/side margin so heads touching y=0 (like T10024) still link to their person.
+                if (b[0] - 0.15 * bw) <= cx <= (b[2] + 0.15 * bw) and (b[1] - 0.20 * bh) <= cy <= (b[3] + 0.05 * bh):
+                    if cy > b[1] + 0.60 * bh:
                         lower_body_hits += 1
                     else:
                         votes[p.track_id] = votes.get(p.track_id, 0) + 1
         best = max(votes.items(), key=lambda kv: kv[1]) if votes else None
-        if best and shared and best[1] / shared >= 0.5:
+        if best and shared and (best[1] >= 2 and best[1] / shared >= 0.40 or best[1] / shared >= 0.50):
             p = next(pp for pp in persons if pp.track_id == best[0])
             fmap = {round(fs.pts, 3): fs for fs in ft.samples}
             for s in p.samples:

@@ -193,18 +193,27 @@ def parse_measures(mask: np.ndarray, crop: np.ndarray, lmk_crop: np.ndarray) -> 
     parse_unrel = hat_in_region > PARSE_UNRELIABLE_HAT
     eyes_f = frac((L_EYE, R_EYE))
     lower_f = frac((NOSE, MOUTH, U_LIP, L_LIP))
+    skin_f = frac((SKIN,))
+    non_face_cover_f = frac((0, HAIR, HAT, CLOTH))
     feature_f = frac((L_BROW, R_BROW, L_EYE, R_EYE, NOSE, MOUTH, U_LIP, L_LIP))
-    # Reject obvious non-face regions (legs, hands, road patches, glare): no facial features at all.
-    # Keep lenient so real overhead/glasses/downward-looking CCTV faces are NEVER hard-deleted.
-    non_face = (not parse_unrel) and (feature_f < 0.015 and eyes_f <= 0.0 and lower_f < 0.010)
+    # Reject:
+    #   (1) obvious feature-less regions (legs, hands, road patches, glare), OR
+    #   (2) central face oval dominated by hair/hijab/hat/cloth/bg with very little skin
+    #       (deterministically stops SCRFD hallucinations on hijabs & backs of black hair).
+    no_features = feature_f < 0.015 and eyes_f <= 0.0 and lower_f < 0.010
+    oval_covered = non_face_cover_f > 0.55 and skin_f < 0.28
+    non_face = (not parse_unrel) and (no_features or oval_covered)
     return {
         # BiSeNet's failure mode on blurred / silhouetted faces is to label the whole face "hat".
         # A hat covering the eyes-nose-mouth hull is implausible, so the parse is treated as unreliable.
         "parse_unreliable": parse_unrel,
         "hat_in_region": hat_in_region,
         "visible_frac": frac(VISIBLE),
+        "skin_frac": skin_f,
+        "non_face_cover_frac": non_face_cover_f,
         "feature_frac": feature_f,
         "non_face": non_face,
+        "oval_covered": oval_covered,
         "lower_face_frac": lower_f,
         "eyes_frac": eyes_f,
         "cover_frac": frac((HAT, HAIR, CLOTH, NECK, NECK_L)),
@@ -300,9 +309,19 @@ def score_faces(
     for i0 in range(0, len(obs), 256):
         chunk = obs[i0 : i0 + 256]
         crops = [o.face_crop for o in chunk]
+        # Give BiSeNet & HeadPose a CLAHE-brightened copy ONLY for very dark/backlit crops
+        # so shadowed real faces aren't misparsed as black hair or background; measurements stay on original pixels.
+        from .detview import correct as _clahe_correct
+
+        parse_crops = [
+            _clahe_correct(c, 0.65)
+            if (c.size > 0 and float(cv2.cvtColor(c, cv2.COLOR_BGR2GRAY).mean()) / 255.0 < 0.28)
+            else c
+            for c in crops
+        ]
         fq = _fiqa_batch(registry, [o.aligned for o in chunk], batch)
-        masks = _parse_batch(registry, crops, batch)
-        poses = _pose(registry, crops, batch)
+        masks = _parse_batch(registry, parse_crops, batch)
+        poses = _pose(registry, parse_crops, batch)
         lmks_crop = [o.lmk5 - np.array(o.face_crop_origin, np.float32) for o in chunk]
         pms = [parse_measures(mk, o.face_crop, lmk_c) for o, mk, lmk_c in zip(chunk, masks, lmks_crop)]
         unrel_idx = [j for j, pm in enumerate(pms) if pm["parse_unreliable"]]

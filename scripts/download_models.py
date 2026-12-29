@@ -24,6 +24,16 @@ GFPGAN_SOURCES = [
     "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.4.onnx",
     "https://huggingface.co/HowToSD/GFPGAN-ONNX/resolve/main/GFPGANv1.4.onnx",
 ]
+OSNET_REID_SOURCES = [
+    (
+        "osnet_ain_x1_0_msmt17.onnx",
+        "https://huggingface.co/mprib/osnet-ain-x1-0-msmt17-onnx/resolve/main/osnet_ain_x1_0_msmt17.onnx",
+    ),
+    (
+        "osnet_x0_25_msmt17.onnx",
+        "https://huggingface.co/kornia/osnet/resolve/main/osnet_x0_25_msmt17.onnx",
+    ),
+]
 QWEN_REPO = "Qwen/Qwen3-VL-4B-Instruct-GGUF"
 SIGLIP_REPO = "google/siglip2-base-patch16-384"
 
@@ -79,6 +89,7 @@ def appearance(cfg, mdir: Path) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-gfpgan", action="store_true")
+    ap.add_argument("--skip-reid", action="store_true")
     ap.add_argument("--skip-appearance", action="store_true")
     args = ap.parse_args()
 
@@ -88,13 +99,14 @@ def main() -> None:
     os.environ["UNIFACE_CACHE_DIR"] = str(mdir / "uniface")
 
     import torch  # noqa: F401  (load CUDA DLLs before onnxruntime)
-    from uniface.constants import AdaFaceWeights, EDifFIQAWeights, HeadPoseWeights, ParsingWeights, SCRFDWeights
+    from uniface.constants import AdaFaceWeights, ArcFaceWeights, EDifFIQAWeights, HeadPoseWeights, ParsingWeights, SCRFDWeights
     from uniface.model_store import verify_model_weights
 
     print("UniFace weights ->", mdir / "uniface")
     for w in (
         SCRFDWeights.SCRFD_10G_KPS,
         AdaFaceWeights.IR_101,
+        ArcFaceWeights.RESNET,
         EDifFIQAWeights.M,
         HeadPoseWeights.RESNET18,
         ParsingWeights.RESNET18,
@@ -113,6 +125,28 @@ def main() -> None:
     if not args.skip_gfpgan:
         print("GFPGAN v1.4 ONNX ->", mdir)
         fetch(GFPGAN_SOURCES, mdir / cfg.models.gfpgan)
+
+    if not args.skip_reid:
+        print("OSNet-AIN x1.0 Re-ID ONNX ->", mdir)
+        if any((mdir / name).exists() for name, _ in OSNET_REID_SOURCES):
+            print("  cached OSNet Re-ID model")
+        else:
+            ok = False
+            for fname, url in OSNET_REID_SOURCES:
+                dest = mdir / fname
+                try:
+                    print(f"  downloading {url}")
+                    tmp = dest.with_suffix(dest.suffix + ".part")
+                    with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
+                        while chunk := r.read(1 << 20):
+                            f.write(chunk)
+                    tmp.replace(dest)
+                    ok = True
+                    break
+                except Exception as e:
+                    print(f"  failed ({fname}): {e}")
+            if not ok:
+                print("  WARNING: OSNet download failed; pipeline will fall back to HSV body descriptors.")
 
     if not args.skip_appearance:
         appearance(cfg, mdir)
