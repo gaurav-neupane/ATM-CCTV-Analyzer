@@ -41,7 +41,7 @@ log = logging.getLogger(__name__)
 ) = range(1, 19)
 VISIBLE = (SKIN, L_BROW, R_BROW, L_EYE, R_EYE, NOSE, MOUTH, U_LIP, L_LIP)
 
-DEFAULT_FIQA_BOUNDS = (0.25, 0.80)  # replaced by calibrate.py output when present
+DEFAULT_FIQA_BOUNDS = (-0.15, 0.65)  # CCTV-realistic defaults (overhead/angled faces score -0.10 to +0.30)
 PARSE_UNRELIABLE_HAT = 0.6
 UNKNOWN_VISIBLE = 0.5  # neutral occlusion value when parsing is unreliable
 
@@ -194,8 +194,9 @@ def parse_measures(mask: np.ndarray, crop: np.ndarray, lmk_crop: np.ndarray) -> 
     eyes_f = frac((L_EYE, R_EYE))
     lower_f = frac((NOSE, MOUTH, U_LIP, L_LIP))
     feature_f = frac((L_BROW, R_BROW, L_EYE, R_EYE, NOSE, MOUTH, U_LIP, L_LIP))
-    # Reject non-face regions (legs, hands, road patches, glare): they lack eyes/nose/mouth classes.
-    non_face = (not parse_unrel) and (feature_f < 0.04 or (eyes_f <= 0.0 and lower_f < 0.015))
+    # Reject obvious non-face regions (legs, hands, road patches, glare): no facial features at all.
+    # Keep lenient so real overhead/glasses/downward-looking CCTV faces are NEVER hard-deleted.
+    non_face = (not parse_unrel) and (feature_f < 0.015 and eyes_f <= 0.0 and lower_f < 0.010)
     return {
         # BiSeNet's failure mode on blurred / silhouetted faces is to label the whole face "hat".
         # A hat covering the eyes-nose-mouth hull is implausible, so the parse is treated as unreliable.

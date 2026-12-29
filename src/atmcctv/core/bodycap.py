@@ -294,10 +294,10 @@ def _zncc(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def is_ghost_track(boxes: np.ndarray, cands: list[Cand], frame_h: int, duration: float) -> bool:
-    """A track whose box never moves (< ~1.5 px at 1080p) and whose appearance never changes."""
-    if len(boxes) < 3 or duration < 5.0 or len(cands) < 2:
+    """A track whose box never moves (< ~1.5-2 px) and whose appearance never changes (posters, trash bins)."""
+    if len(boxes) < 3 or duration < 1.5 or len(cands) < 2:
         return False
-    if float(np.asarray(boxes, np.float32).std(axis=0).max()) >= 0.0015 * frame_h:
+    if float(np.asarray(boxes, np.float32).std(axis=0).max()) >= 0.002 * frame_h:
         return False
     cs = sorted(cands, key=lambda c: c.pts)
     a = cv2.imdecode(np.frombuffer(cs[0].jpg, np.uint8), cv2.IMREAD_GRAYSCALE)
@@ -305,4 +305,4 @@ def is_ghost_track(boxes: np.ndarray, cands: list[Cand], frame_h: int, duration:
     if a is None or b is None:
         return False
     a, b = cv2.resize(a, (48, 96)), cv2.resize(b, (48, 96))
-    return _zncc(a, b) > 0.9
+    return _zncc(a, b) > 0.88

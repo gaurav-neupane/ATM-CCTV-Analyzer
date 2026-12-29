@@ -47,7 +47,7 @@ def basic_flags(raw: dict, pm: dict, obs, cfg) -> list[str]:
         f.append("NON_FACE")
     if eyes_parsed and lower_hidden and pm.get("cover_frac", 0.0) > 0.6:
         f.append("FULL_COVER")
-    if obs.touches_edge or obs.head_out_of_frame:
+    if obs.touches_edge or obs.head_out_of_frame or (reliable and pm.get("visible_frac", 1.0) < 0.65):
         f.append("PARTIAL_FACE")
     if abs(raw["yaw"]) > float(cfg.flags.extreme_yaw) or abs(raw["pitch"]) > float(cfg.flags.extreme_pitch):
         f.append("EXTREME_POSE")

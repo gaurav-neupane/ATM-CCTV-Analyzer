@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 DIM = 512
 APP_DIM = 768
 MAX_LIMIT = 16384
-DEFAULT_BANDS = {"strong": 0.50, "possible": 0.40, "weak": 0.32}  # uncalibrated defaults (AdaFace cosine, CCTV-tuned)
+DEFAULT_BANDS = {"strong": 0.45, "possible": 0.35, "weak": 0.25}  # uncalibrated defaults (AdaFace cosine, low-res CCTV)
 FACES, TEMPLATES, APPEARANCE = "faces", "templates", "appearance"
 _lock = threading.RLock()
 

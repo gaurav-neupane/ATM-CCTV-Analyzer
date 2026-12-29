@@ -445,6 +445,13 @@ def coarse_pass(
         if is_ghost_track(np.stack([s.bbox for s in t.samples]), cands, H, t.duration):
             n_ghost += 1
             continue
+        # Drop brief non-person blobs (e.g. trash bins / bags) with neither confident pose keypoints nor high det conf.
+        if t.duration < 3.0 and t.samples:
+            max_kpt = max(float(s.kpts[(0, 1, 2, 3, 4, 5, 6), 2].max()) for s in t.samples)
+            max_conf = max(float(s.conf) for s in t.samples)
+            if max_kpt < 0.35 and max_conf < 0.45:
+                n_ghost += 1
+                continue
         kept.append(t)
         crops[t.track_id] = cands
     person_tracks = sorted(kept, key=lambda t: t.t_start)

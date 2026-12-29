@@ -123,20 +123,20 @@ dense:
   fallback_face_conf: 0.35   # allowed only tightly at the head-keypoint anchor with valid 5-lmk geometry
   face_input_size: 480       # balanced SCRFD crop size for both fascia and lobby footage
   min_iod_skip: 8.0          # drop microscopic <8 px eye-distance noise before alignment
-  min_display_score: 25.0    # drop false-positive face crops below this quality score (fallback to head/body crop)
-  max_display_caps: 2        # drop face crops hitting 3+ hard caps (e.g. tiny + edge + head out + <35% visible)
+  min_display_score: 12.0    # keep partial/low-res real faces visible (labeled PARTIAL_FACE)
+  max_display_caps: 3        # only drop extreme degenerate artifacts hitting all 4 caps
   max_anchor_dist: 0.35
   batch: 32
   hold_s: 0.4
 
 dedup:
-  face_sim: 0.48             # auto-merge same person within ONE video (Grade A/B pair, no clothing conflict)
-  face_sim_low_q: 0.65       # stricter threshold when either face is Grade C / low-res
-  face_sim_min: 0.30         # minimum face sim required alongside strong clothing/body match
+  face_sim: 0.42             # auto-merge same person within ONE video (Grade A/B or corroborating body)
+  face_sim_low_q: 0.62       # stricter threshold when either face is Grade C / low-res
+  face_sim_min: 0.28         # minimum face sim required alongside strong clothing/body match
   body_sim: 0.78             # intra-video clothing HSV cosine similarity (never auto-merges without face sim)
-  body_conflict_sim: 0.65    # hard veto: never auto-merge tracks with clearly different clothing
-  face_override_sim: 0.68    # Grade A/B face sim needed to override a clothing-conflict veto
-  possible_dup_sim: 0.35     # borderline range flagged in UI as possible duplicate
+  body_conflict_sim: 0.62    # hard veto: never auto-merge tracks with clearly different clothing
+  face_override_sim: 0.65    # Grade A/B face sim needed to override a clothing-conflict veto
+  possible_dup_sim: 0.32     # borderline range flagged in UI as possible duplicate
   max_overlap_s: 1.0         # hard guard: never merge tracks coexisting longer than this
 
 quality:
@@ -158,11 +158,14 @@ select:
 search:
   gallery_frame_step: 1      # check every frame so the sharpest pause frame is not skipped
   faces_per_track: 5
-  min_visible_frac: 0.35
-  min_match_iod: 20.0        # strict Tier-1 eligibility: blur/tiny faces stay PERSON_NO_FACE (not matchable)
-  max_match_yaw: 40.0
-  max_match_pitch: 30.0
-  min_match_visible_frac: 0.45
+  min_visible_frac: 0.25
+  min_match_iod: 10.0        # low-res CCTV matchable floor (hair/helmet/no-face stays PERSON_NO_FACE)
+  min_match_score: 22.0
+  standard_match_iod: 16.0
+  standard_match_score: 40.0
+  max_match_yaw: 60.0
+  max_match_pitch: 60.0
+  min_match_visible_frac: 0.25
   bands: {strong: null, possible: null, weak: null}   # set by calibrate.py; defaults applied in code when null
 
 recon:                              # multi-view frontal face reconstruction (docs/face_reconstruction.md)
