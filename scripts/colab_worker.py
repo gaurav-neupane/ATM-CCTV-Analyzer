@@ -690,7 +690,7 @@ class RemoteWorker:
                 # Preview rescue for backlit/dark real faces (like T118/T123/T134): if SCRFD caught valid
                 # geometry that wasn't oval-covered hair/hijab, keep top-1 as non-matchable preview.
                 if not show and scored:
-                    non_covered = [sf for sf in scored if not (sf.parse or {}).get("oval_covered", False)]
+                    non_covered = [sf for sf in scored if not (sf.parse_frac or {}).get("oval_covered", False)]
                     if non_covered:
                         show = [max(non_covered, key=lambda sf: (float(sf.obs.det_conf), float(sf.q.total)))]
 
@@ -811,7 +811,7 @@ class RemoteWorker:
                     )
 
                 segs = [{"t_start": round(float(pt.t_start), 2), "t_end": round(float(pt.t_end), 2)}]
-                n_oval_cov = sum(1 for sf in scored if (sf.parse or {}).get("oval_covered", False))
+                n_oval_cov = sum(1 for sf in scored if (sf.parse_frac or {}).get("oval_covered", False))
                 n_non_face = sum(1 for sf in scored if "NON_FACE" in sf.q.flags)
                 if not scored:
                     fallback_note = "No face detected (head & body crop saved)"
